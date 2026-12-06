@@ -22,6 +22,21 @@ The same command accepts `multi_select GB01`, `dependency W01`, and `state_predi
 
 Each round records its draft and state in `rounds/NN/`. The output root contains the final `SKILL.md` and `FROZEN.json`, which records the file hash, training verdict counts, and unchecked trajectories.
 
+### Extract condition/event/outcome triples
+
+Run the standalone extractor on one public training trajectory with the same endpoint config:
+
+```sh
+python -m skill_experiments.family_skills dependency W01 extract --method skill_state_triples --case R01 --config run-config.json --out runs/triples/W01-R01
+```
+
+Omit `--case` to process all training trajectories for the instance. The model groups consecutive
+actions and writes English text and evidence references for each field. An unknown condition or
+outcome is stored as `{"text":"Unknown","refs":[]}`. The extractor checks the order and timing
+of citations. For P01 it also checks the reported color differences against complete observed
+boards. Each completed `evidence/<case>.json` contains the original trajectory, indexed events,
+and validated triples. `summary.json` records the counts after extraction finishes.
+
 ### Score a frozen skill
 
 Set the evaluation endpoint and served model with the shared evaluator options or environment variables.
@@ -33,5 +48,5 @@ python -m skill_experiments eval boolean MX01 skill_state --skill-file runs/skil
 ### Run the offline tests
 
 ```sh
-python -m unittest algorithm.test_skill_state
+python -m unittest algorithm.test_skill_state algorithm.test_skill_state_triples
 ```

@@ -53,6 +53,52 @@ RULE = obj({"decision": TEXT, "instruction": TEXT, "order": {"type": "integer"}}
 PROPOSALS = obj({"rules": {"type": "array", "items": RULE, "minItems": 1, "maxItems": 8}, "alternative": TEXT})
 
 
+def choice(values):
+    return {"type": "string", "enum": list(values)}
+
+
+def trajectory_actions(events):
+    actions = {}
+    for event, record in events.items():
+        if event == "submitted":
+            actions[event] = record
+        elif event.startswith("step/"):
+            if isinstance(record, dict) and "action" in record:
+                actions[event] = record["action"]
+            elif isinstance(record, dict):
+                fields = {k: record[k] for k in ("button", "valve", "key") if k in record}
+                if not fields:
+                    raise ValueError(f"Missing public action at {event}")
+                actions[event] = fields
+            else:
+                actions[event] = record
+    if "end_action" in events:
+        actions["end_action"] = events["end_action"]
+    return actions
+
+
+TERMINAL_FIELDS = {"outcome", "terminal", "terminal_observation", "terminal_reward",
+                   "end_reason", "task_success", "final_draft", "reward", "feedback"}
+
+
+def p01_board_changes(events):
+    """Index every color difference between two complete public boards in A-I order."""
+    from state_prediction_env.core import BUTTONS, valid_state
+
+    changes = {}
+    for event, record in events.items():
+        if not event.startswith("step/") or not isinstance(record, dict):
+            continue
+        before, after = record.get("before"), record.get("after")
+        if not isinstance(before, dict) or not isinstance(after, dict):
+            continue
+        old, new = before.get("colors"), after.get("colors")
+        if valid_state(old) and valid_state(new):
+            changes[event] = [{"cell": cell, "before": a, "after": b}
+                              for cell, a, b in zip(BUTTONS, old, new) if a != b]
+    return changes
+
+
 def compact(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
@@ -89,7 +135,7 @@ def public_events(raw):
     return events
 
 
-def ask(model, system, instance, phase, data, schema, validate):
+def ask(model, system, instance, phase, data, schema, validate, *, condition="skill_state"):
     feedback = None
     for attempt in range(3):
         payload = dict(data)
@@ -102,7 +148,7 @@ def ask(model, system, instance, phase, data, schema, validate):
         if budget < 128:
             raise ContextLimit("Insufficient room for the skill-state response")
         fmt = {"type": "json_schema", "json_schema": {"name": "skill_state_output", "strict": True, "schema": schema}}
-        output = model.generate(messages, budget, {"instance": instance, "condition": "skill_state",
+        output = model.generate(messages, budget, {"instance": instance, "condition": condition,
             "endpoint": "extraction", "phase": f"{phase}/{attempt + 1}"}, response_format=fmt)
         try:
             return validate(json_object(output.skill()))
