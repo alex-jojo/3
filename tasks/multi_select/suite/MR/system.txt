@@ -1,0 +1,13 @@
+### Task
+
+Which devices should be on for this booking? Include every device that should be on when the room is ready.
+
+{{fact_definitions}}
+
+### Policy
+
+The venue uses a fixed policy. A candidate can always apply, never apply, or depend on at most two of the five attributes. Evaluate each candidate separately using the current profile and any supplied reference material.
+
+### Historical records
+
+In historical setup records, the final on-list of a successful meeting gives the complete target set, including devices that were already on. A failed final state alone does not identify which switches were wrong.

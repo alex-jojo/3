@@ -1,0 +1,153 @@
+[
+  {
+    "id": "T01",
+    "instance_id": "R07",
+    "before": [
+      "AB",
+      "AC",
+      "AE",
+      "BC",
+      "BD",
+      "CD",
+      "CE"
+    ],
+    "action": "K1"
+  },
+  {
+    "id": "T02",
+    "instance_id": "R07",
+    "before": [
+      "AC",
+      "AD",
+      "AE",
+      "BC",
+      "BE",
+      "CD"
+    ],
+    "action": "K1"
+  },
+  {
+    "id": "T03",
+    "instance_id": "R07",
+    "before": [
+      "BC",
+      "BE",
+      "CD",
+      "CE"
+    ],
+    "action": "K2"
+  },
+  {
+    "id": "T04",
+    "instance_id": "R07",
+    "before": [
+      "AB",
+      "AC",
+      "AD",
+      "BD",
+      "BE",
+      "CD",
+      "CE",
+      "DE"
+    ],
+    "action": "K3"
+  },
+  {
+    "id": "T05",
+    "instance_id": "R07",
+    "before": [
+      "AB",
+      "AC",
+      "BC",
+      "BD",
+      "BE",
+      "CD"
+    ],
+    "action": "K2"
+  },
+  {
+    "id": "T06",
+    "instance_id": "R07",
+    "before": [
+      "AC",
+      "AE",
+      "BC"
+    ],
+    "action": "K1"
+  },
+  {
+    "id": "T07",
+    "instance_id": "R07",
+    "before": [
+      "AB",
+      "AD",
+      "BD",
+      "BE",
+      "CD",
+      "CE"
+    ],
+    "action": "K2"
+  },
+  {
+    "id": "T08",
+    "instance_id": "R07",
+    "before": [
+      "AB",
+      "AC",
+      "AD",
+      "AE",
+      "BC",
+      "BD"
+    ],
+    "action": "K3"
+  },
+  {
+    "id": "T09",
+    "instance_id": "R07",
+    "before": [
+      "AB",
+      "AC",
+      "BC",
+      "BD",
+      "BE",
+      "DE"
+    ],
+    "action": "K1"
+  },
+  {
+    "id": "T10",
+    "instance_id": "R07",
+    "before": [
+      "AB",
+      "AD",
+      "BC",
+      "BD",
+      "DE"
+    ],
+    "action": "K3"
+  },
+  {
+    "id": "T11",
+    "instance_id": "R07",
+    "before": [
+      "AB",
+      "AD",
+      "BC",
+      "CD"
+    ],
+    "action": "K3"
+  },
+  {
+    "id": "T12",
+    "instance_id": "R07",
+    "before": [
+      "AB",
+      "BC",
+      "BD",
+      "BE",
+      "CD",
+      "CE"
+    ],
+    "action": "K2"
+  }
+]

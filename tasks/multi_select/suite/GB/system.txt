@@ -1,0 +1,13 @@
+### Task
+
+Which shelf items belong in the gift box for this order?
+
+{{fact_definitions}}
+
+### Policy
+
+The store uses a fixed policy. A candidate can always apply, never apply, or depend on at most two of the five attributes. Evaluate each candidate separately using the current profile and any supplied reference material.
+
+### Historical records
+
+In historical packing records, a successful sealed box gives the complete set of required items for that order. A failed box may contain an extra unit of a required item, an extra item type, or a missing item.

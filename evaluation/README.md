@@ -1,0 +1,15 @@
+# Held-out evaluation
+
+Use this evaluator for every new held-out model run. Run from the repository root with `python -m skill_experiments eval FAMILY INSTANCE METHOD --out DIRECTORY`. Use a fresh directory for each run. The [task catalog](../tasks/README.md) identifies the dataset, protocol and native grader for each environment. The [baseline guide](../baselines/README.md) lists valid methods, required skill files and endpoint settings.
+
+| Module | Responsibility |
+| --- | --- |
+| [baseline_eval.py](baseline_eval.py) | Load the instance-wide or per-case skill, run the solver, record transcripts and aggregate grades. |
+| [baseline_suites.py](baseline_suites.py) | Resolve the family and instance to their released questions, public messages, environment session and grader. |
+| [baseline_replay.py](baseline_replay.py) | Replay recorded model replies against the same environment and check the original grades. |
+
+Each scored case has a `cases/<case>/episode.json`. The run's `metrics.json` records the selected cases, model settings, per-case skill digests, correct answers, scored cases and planned cases. An unscored case is identified separately. SkillRefiner also records `refinement_format_status` from its v5 receipt.
+
+Multi-select uses interactive tool episodes with hidden step rewards by default. Use the original protocol for an archived replay. See the [PR01 walkthrough](../README.md#supplier-review-walkthrough-pr01) for a complete example and [verification](verification/) for the offline checks.
+
+Runs with `format_errors_version` set to `native_submission_v1` count one format error for each scored turn with an incomplete reply or a submission rejected by the native format checks. These include invalid labels or state shapes, unknown tools, invalid arguments and malformed supplier reports. A well-formed wrong prediction, a premature submission with a valid payload, or a valid operation attempted before its prerequisites earns zero format errors. The run total sums the per-case counts. Replay uses the original counting rule for older runs that omit the version.

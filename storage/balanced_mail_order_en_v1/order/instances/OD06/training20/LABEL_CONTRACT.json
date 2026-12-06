@@ -1,0 +1,8 @@
+{
+  "schema": "bool_skill_trajectory_v1",
+  "trajectory_sha256": "19fc45c3f0b72f539c12821c95bd95a77c8eaec35fc6f92e5e7202785d8c6aa3",
+  "successes": 10,
+  "failures": 10,
+  "public_feedback_version": "checkout_correctness_only_v1",
+  "source": "verified_synthetic_CPU_action_replay"
+}

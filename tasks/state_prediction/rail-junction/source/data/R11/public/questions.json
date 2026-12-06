@@ -1,0 +1,148 @@
+[
+  {
+    "id": "T01",
+    "instance_id": "R11",
+    "before": [
+      "BC",
+      "BE",
+      "CD",
+      "DE"
+    ],
+    "action": "K3"
+  },
+  {
+    "id": "T02",
+    "instance_id": "R11",
+    "before": [
+      "AB",
+      "AC",
+      "AD",
+      "AE",
+      "BD",
+      "BE",
+      "CE"
+    ],
+    "action": "K3"
+  },
+  {
+    "id": "T03",
+    "instance_id": "R11",
+    "before": [
+      "AB",
+      "AC",
+      "AD",
+      "BC",
+      "BE"
+    ],
+    "action": "K1"
+  },
+  {
+    "id": "T04",
+    "instance_id": "R11",
+    "before": [
+      "AB",
+      "AD",
+      "BC",
+      "BD",
+      "BE",
+      "DE"
+    ],
+    "action": "K3"
+  },
+  {
+    "id": "T05",
+    "instance_id": "R11",
+    "before": [
+      "AD",
+      "AE",
+      "BC",
+      "BE",
+      "CD",
+      "CE"
+    ],
+    "action": "K3"
+  },
+  {
+    "id": "T06",
+    "instance_id": "R11",
+    "before": [
+      "AD",
+      "AE",
+      "BC",
+      "CD",
+      "CE"
+    ],
+    "action": "K2"
+  },
+  {
+    "id": "T07",
+    "instance_id": "R11",
+    "before": [
+      "AB",
+      "AD",
+      "AE",
+      "BD",
+      "CD",
+      "DE"
+    ],
+    "action": "K1"
+  },
+  {
+    "id": "T08",
+    "instance_id": "R11",
+    "before": [
+      "AC",
+      "AD",
+      "CD"
+    ],
+    "action": "K2"
+  },
+  {
+    "id": "T09",
+    "instance_id": "R11",
+    "before": [
+      "AB",
+      "AD",
+      "BE",
+      "CD",
+      "CE",
+      "DE"
+    ],
+    "action": "K1"
+  },
+  {
+    "id": "T10",
+    "instance_id": "R11",
+    "before": [
+      "AD",
+      "BD",
+      "DE"
+    ],
+    "action": "K1"
+  },
+  {
+    "id": "T11",
+    "instance_id": "R11",
+    "before": [
+      "BD",
+      "BE",
+      "CD",
+      "CE"
+    ],
+    "action": "K2"
+  },
+  {
+    "id": "T12",
+    "instance_id": "R11",
+    "before": [
+      "AB",
+      "AC",
+      "AD",
+      "AE",
+      "BC",
+      "BD",
+      "CD"
+    ],
+    "action": "K2"
+  }
+]

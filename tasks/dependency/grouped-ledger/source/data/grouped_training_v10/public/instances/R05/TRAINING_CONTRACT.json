@@ -1,0 +1,12 @@
+{
+  "schema": "grouped_ledger_cpu_trajectory_v1",
+  "instance": "R05",
+  "count": 20,
+  "success": 10,
+  "failure": 10,
+  "calls": 83,
+  "trajectory_sha256": "2576b4e9d1ec88d1278294d5f30cebd5aa5551be4dd357b6a119b0daf6ecf32c",
+  "global_completion_table_visible": false,
+  "model_reasoning_present": false,
+  "source": "actual_configurable_CPU_backend_reference_execution"
+}

@@ -1,0 +1,12 @@
+{
+  "schema": "workshop_long_training_v1",
+  "instance": "W11",
+  "count": 20,
+  "success": 10,
+  "failure": 10,
+  "calls": 97,
+  "trajectory_sha256": "444ca845de50a188293a500525f01a11a970199e301c60bf3774e7606a2e1fb8",
+  "global_completion_table_visible": false,
+  "model_reasoning_present": false,
+  "source": "actual_configurable_CPU_backend_reference_execution"
+}

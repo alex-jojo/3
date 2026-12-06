@@ -1,0 +1,90 @@
+# Python-generated files
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+build/
+!/tasks/dependency/grouped-ledger/source/data/build/
+dist/
+
+# Machine-local files and credentials
+AGENTS.md
+.cache
+.tmp
+.env
+.env.*
+!.env.example
+.venv
+venv/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Data, weights, results, logs and links to external storage
+/tasks/boolean/email-priority/source/runs
+/experiments/qwen3_runtime/logs
+/models/
+/results
+/outputs/
+/output/
+*.log
+*.pid
+*.pt
+*.pth
+*.safetensors
+*.bin
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+*.orig
+*.bak
+
+# Frozen experiment installations with embedded runtime copies
+/pyramid_first_four_gpu6_20261110_v*/
+/*12_skillpyramid_gpu[0-9]*_20[0-9]*/
+
+# Historical duplicate sources and deployment artifacts
+/tasks/boolean/email-priority/source/code_snapshots/
+/tasks/boolean/email-priority/source/DEPLOYMENT_MANIFEST.json
+/tasks/boolean/email-priority/source/deployment_*.json
+/tasks/boolean/email-priority/source/SERVER_DEPLOYMENT.md
+/experiments/qwen3_runtime/*_process.json
+/experiments/qwen3_runtime/server_state*.json
+/experiments/qwen3_runtime/conda_environment.json
+/experiments/qwen3_runtime/requirements.python312_legacy.lock.txt
+
+# Local prompt previews and synchronization receipts (runtime prompts live in mail_trace2skill)
+/tasks/boolean/email-priority/source/trace2skill_upstream_mail_prompt_minimal_v1/
+/tasks/boolean/email-priority/source/trace2skill_upstream_map_reference_v1/
+
+# Server-specific recovery/service tools; preserve locally, outside the portable source set
+/tasks/boolean/email-priority/source/check_final_merge_recovery_offline.py
+/tasks/boolean/email-priority/source/check_queued_skill_tests_offline.py
+/tasks/boolean/email-priority/source/one_step_mail_gpu2_retest.py
+/tasks/boolean/email-priority/source/queue_recovered_skill_tests_gpu2.py
+/tasks/boolean/email-priority/source/resume_boolean12_final_merge_8193.py
+/tasks/boolean/email-priority/source/serve_qwen3_gpu2_16k.py
+/tasks/boolean/email-priority/source/serve_qwen3_gpu2_8193.py
+/tasks/boolean/email-priority/source/watch_final_merge8193.py
+/tasks/boolean/email-priority/source/watch_recovered_skill_tests.py
+
+# Local evaluations, caches, external skills and weights
+/storage/*
+!/storage/balanced_mail_order_en_v1/
+!/storage/data
+!/storage/verification
+!/storage/datasets/
+!/storage/parallel_review/
+!/storage/workshop/
+/evaluation/verification/*.json
+/storage/datasets/workflow_english_references/
+/puzzle12_skillpyramid_gpu2_20261112_163518_417f
+/SOURCE_ARCHIVE.txt
+/tasks/boolean/checkout-promotions/source/runs/
+/tasks/boolean/code-review-routing/source/runs/
+*.local.json
+/.skillrefiner-runtime/
