@@ -6,6 +6,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
 from .bucket_skills import build_tasks, dump
+from . import channel_replay
 from .l1_support import encode, support
 
 PROPOSE = """Propose one coherent operational skill for this environment from the L1
@@ -88,14 +89,14 @@ rejected alternative labels, in contrast_buckets. Failure of one label alone
 cannot establish a different correct label. Explicit overrides may order
 competing choices or overlapping action scopes when supported by evidence."""
 
-SCOPE_INSTRUCTIONS += """\nUse typed field comparisons or collection membership when they express the
+LEGACY_INVENTORY = """\nUse typed field comparisons or collection membership when they express the
 observed condition. For inventory use initial_available_outputs at opening
 or the latest previously_observed_outputs. Use required_output for the task
 target. Missing inventory is unknown. Avoid matching complete sentences from
 starting_stock or task descriptions when an equivalent structured fact exists."""
 
-PROPOSE += "\n\n" + SCOPE_INSTRUCTIONS
-REFLECT += "\n\n" + SCOPE_INSTRUCTIONS
+PROPOSE += "\n\n" + SCOPE_INSTRUCTIONS + LEGACY_INVENTORY
+REFLECT += "\n\n" + SCOPE_INSTRUCTIONS + LEGACY_INVENTORY
 
 
 def object_schema(properties):
@@ -104,6 +105,8 @@ def object_schema(properties):
 
 
 def effect_is_testable(effect):
+    if channel_replay.public_effect(effect):
+        return bool(effect.get("feedback") or effect.get("observations") or effect.get("state", {}).get("compared"))
     known = {"feedback", "position_diff", "set_diff", "read_observation", "state_snapshot", "terminal_feedback"}
     return bool(effect) and all(v["kind"] in known for v in effect.values())
 
@@ -174,6 +177,9 @@ def overlap(left, right):
 
 
 def correct_submission(card):
+    feedback = card["effect"].get("feedback", {}).get("value", {}).get("terminal.feedback", {})
+    if isinstance(feedback, dict) and feedback.get("correct") is True:
+        return True
     field = card["effect"].get("correct", {})
     return field.get("kind") == "feedback" and field.get("value") is True
 
@@ -239,6 +245,8 @@ def validate_policy(value, cards):
                 raise ValueError("Use only correct submissions of the chosen label as supporting buckets; "
                                  "place comparison evidence in contrast_buckets")
         elif set(result) == {"fixed"}:
+            if any(channel_replay.public_effect(c["effect"]) for c in cited):
+                channel_replay.check_prediction(result["fixed"])
             shape = prediction_schema(result["fixed"])
             if not any(matches(rule["event"], c["event"]) and effect_is_testable(c["effect"])
                        and prediction_schema(c["effect"]) == shape for c in cards):
@@ -360,6 +368,8 @@ def invalid_constant(token):
 
 def prediction_schema(value, field=""):
     """Expose representation types, without exposing feedback values or array lengths."""
+    if not field and channel_replay.public_effect(value):
+        return channel_replay.effect_schema()
     if field == "kind":
         return {"type": "string", "enum": [value]}
     if isinstance(value, dict):
@@ -398,6 +408,8 @@ def assess_record(record, rules, answers, overrides):
     """Compare each in-scope rule with the evidence, then count this step once."""
     if set(answers) != {r["id"] for r in rules}:
         raise ValueError("Verification must assess every in-scope rule exactly once")
+    if record.get("source", {}).get("schema") == "public_action_v3":
+        return channel_replay.assess(record, rules, answers, overrides)
     expected = normalized(record["effect"]) if effect_is_testable(record["effect"]) else None
     shadowed = set()
     for rule_id, answer in answers.items():
@@ -509,15 +521,28 @@ def verify(context, policy, records, factory, folder, instance, workers):
             return value
 
         path = folder / hashlib.sha256(record["record_id"].encode()).hexdigest()[:20]
-        answers = request(factory, path, messages(context, REPLAY, payload), object_schema(specs), validate,
+        instruction = REPLAY
+        if record["source"].get("schema") == "public_action_v3":
+            instruction = REPLAY[:REPLAY.index("For position_diff")] + (
+                "Use zero-based JSON Pointer paths. Predict state changes, observations and feedback "
+                "independently. Return an object keyed by every supplied rule ID.")
+        answers = request(factory, path, messages(context, instruction, payload), object_schema(specs), validate,
                          {"endpoint": "extraction", "phase": "verification", "instance": instance,
                           "case": record["source"]["case"], "record_id": record["record_id"]})
         return assess_record(record, rules, {aliases[k]: v for k, v in answers.items()}, overrides)
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         verdicts = list(pool.map(replay, records))
+    return replay_report(verdicts)
+
+
+def replay_report(verdicts):
     totals = {label: sum(v["verdict"] == label for v in verdicts) for label in ("support", "conflict", "unknown")}
-    return {"counts": totals, "records": verdicts}
+    report = {"counts": totals, "records": verdicts}
+    if any("channels" in v for v in verdicts):
+        report["channel_counts"] = {k: {label: sum(v["channels"][k] == label for v in verdicts)
+                                        for label in totals} for k in channel_replay.CHANNELS}
+    return report
 
 
 def prepare(rows, data, instance):
@@ -678,14 +703,14 @@ def restore_exact_events(previous, current, cards):
             return None
     rows = [old_rows[r["record_id"]] if encode(r["source"]["event"]) in restored else r
             for r in current["report"]["records"]]
-    counts = {label: sum(r["verdict"] == label for r in rows) for label in ("support", "conflict", "unknown")}
-    report = {"records": rows, "counts": counts}
+    report = replay_report(rows)
+    counts = report["counts"]
     return {"policy": verified_policy(policy, verification_by_event(report)), "report": report, **counts,
             "round": current["round"], "restored_from_round": previous["round"],
             "restored_events": [json.loads(k) for k in sorted(restored)]}
 
 
-def reflection_payload(inputs, instance, policy, report, cards, model, summary, regressions):
+def reflection_payload(inputs, instance, policy, report, cards, model, summary, regressions, instruction=REFLECT):
     lost = {key for change in regressions for key in change["lost_records"]}
     failures = [r for r in report["records"] if r["verdict"] != "support"]
     failures.sort(key=lambda r: (r["record_id"] not in lost, r["verdict"] != "conflict"))
@@ -720,7 +745,7 @@ def reflection_payload(inputs, instance, policy, report, cards, model, summary, 
                 related[card["bucket_id"]] = card
         trial["related_l1_cards"] = list(related.values())
         trial["deferred_record_ids"].remove(failure["record_id"])
-        if model.counter(messages(inputs.pyramid_context, REFLECT, trial)) + 4096 <= model.settings.context_window:
+        if model.counter(messages(inputs.pyramid_context, instruction, trial)) + 4096 <= model.settings.context_window:
             payload = trial
     if failures and not payload["failures"]:
         raise ValueError("A complete counterexample and its original trajectory exceed the context window")
@@ -744,7 +769,13 @@ def refine(inputs, instance, rows, data, folder, factory, workers, max_reflectio
                     "record_count": len(records), "selection": ["support descending", "conflict ascending", "round ascending"]})
     schema = scoped_policy_schema(cards)
     validate = lambda value: validate_policy(scope_candidate_priorities(value), cards)
-    prompt = messages(inputs.pyramid_context, PROPOSE, {"l1_cards": cards, "cross_bucket_contrast": contrasts})
+    proposal, reflection = PROPOSE, REFLECT
+    if data.get("schema") == "effect_event_v3":
+        instructions = ("\nUse opening facts and the recorded pre-action state. State paths use zero-based JSON "
+                        "Pointers. Predict supported channels independently. Missing fields are unknown.")
+        proposal = proposal.replace(LEGACY_INVENTORY, instructions)
+        reflection = reflection.replace(LEGACY_INVENTORY, instructions)
+    prompt = messages(inputs.pyramid_context, proposal, {"l1_cards": cards, "cross_bucket_contrast": contrasts})
     candidates = []
     stopped = {}
     for round_id in range(max_reflections + 1):
@@ -773,8 +804,8 @@ def refine(inputs, instance, rows, data, folder, factory, workers, max_reflectio
         if report["counts"]["support"] == len(records) or round_id == max_reflections:
             break
         payload = reflection_payload(inputs, instance, checked_policy, report, cards, factory(current / "count"),
-                                     summary, regressions)
-        prompt = messages(inputs.pyramid_context, REFLECT, payload)
+                                     summary, regressions, reflection)
+        prompt = messages(inputs.pyramid_context, reflection, payload)
     alternatives = []
     for previous, candidate in zip(candidates, candidates[1:]):
         if candidate["regressions"]:

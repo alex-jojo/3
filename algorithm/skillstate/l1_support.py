@@ -25,6 +25,7 @@ def support(bucket):
                        "values": [{"id": f"f{len(fields)+1}v{n}", "value": json.loads(v), "count": count}
                                   for n, (v, count) in enumerate(sorted(counts.items()), 1)]})
 
+    public = bucket.get("schema") == "effect_event_v3"
     for path in sorted(set().union(*(r.keys() for r in rows))):
         label = ".".join(path)
         values = [r.get(path) for r in rows]
@@ -42,7 +43,14 @@ def support(bucket):
             for item in sorted(items):
                 add(f"{label} contains {item}", [
                     any(encode(x) == item for x in v) if isinstance(v, list) else None for v in values])
-        if path == ("colors",):
+        pointer = "/" + "/".join(k.replace("~", "~0").replace("/", "~1") for k in path[1:])
+        indexed = public and path[0] == "state" and (bucket["state_types"].get(pointer) == "bits"
+                                                      or lists and bucket["state_types"].get(pointer) != "set")
+        if indexed:
+            sequences = [v if isinstance(v, (str, list)) else [] for v in values]
+            for pos in range(max(map(len, sequences), default=0)):
+                add(f"{label}[{pos}]", [v[pos] if pos < len(v) else None for v in sequences])
+        elif not public and path == ("colors",):
             for pos in range(max((len(v) for v in values if isinstance(v, str)), default=0)):
                 add(f"{label}[position {pos + 1}]", [
                     v[pos] if isinstance(v, str) and pos < len(v) else None for v in values])

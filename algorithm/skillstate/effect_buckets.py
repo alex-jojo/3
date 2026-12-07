@@ -4,115 +4,47 @@ import hashlib
 import json
 from pathlib import Path
 
+from .legacy_effects import observed_effect as legacy_effect
+from .public_steps import initial_outputs
+from .state_diff import evidence_effect
+
 
 def json_key(value):
     return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
 
-def field_effect(name, condition, outcome):
-    if name not in outcome or outcome[name] is None:
-        return {"kind": "missing_after"}
-    after = outcome[name]
-    if name in {"correct", "reward", "error", "ok"}:
-        return {"kind": "feedback", "value": after}
-    if name == "colors":
-        before = condition.get(name)
-        if before is None:
-            return {"kind": "missing_before"}
-        if not (isinstance(before, str) and isinstance(after, str) and before
-                and len(before) == len(after) and set(before + after) <= {"0", "1"}):
-            raise ValueError("Expected equal-length bit strings for colors")
-        changes = [{"position_1based": pos, "from": old, "to": new}
-                   for pos, (old, new) in enumerate(zip(before, after), 1) if old != new]
-        return {"kind": "position_diff", "changes": changes}
-    if name == "available_outputs":
-        before = condition.get("previously_observed_outputs")
-        if before is None:
-            return {"kind": "missing_before"}
-        if not all(isinstance(v, list) and all(isinstance(x, str) for x in v)
-                   for v in (before, after)):
-            raise ValueError("Expected lists of output names for available_outputs")
-        return {"kind": "set_diff", "added": sorted(set(after) - set(before)),
-                "removed": sorted(set(before) - set(after))}
-    raise ValueError(f"No defined effect semantics for {name!r}")
-
-
-STOCK_OUTPUTS = dict(zip(
-    ("treated core", "formed core", "activated joint", "shaped joint", "assembly-station",
-     "calibrated fixture", "tuning-station", "packaging-station"),
-    ("treat_core", "form_core", "activate_joint", "shape_joint", "assemble_unit",
-     "calibrate_bench", "tune_unit", "package_unit"),
-))
-
-
-def initial_outputs(row):
-    """Decode the workshop's complete public opening inventory only at its first step."""
-    if row["action_id"] != "step/1" or row.get("previous_action_id") is not None:
-        return None
-    stock = row["condition"].get("starting_stock")
-    if stock == "No listed processing operation has been performed on the supplied stock.":
-        return []
-    ending = " All other listed processing has not been performed."
-    if not isinstance(stock, str) or not stock.endswith(ending):
-        return None
-    lookup = {f"The {label} output is already present in the supplied stock": "output:" + tool
-              for label, tool in STOCK_OUTPUTS.items()}
-    inventory = stock[:-len(ending)]
-    if not inventory.endswith("."):
-        return None
-    sentences = inventory[:-1].split(". ")
-    if not all(s in lookup for s in sentences):
-        return None
-    return sorted({lookup[s] for s in sentences})
-
-
 def observed_effect(row, *, legacy=False):
-    outcome = row["outcome"]
-    fields = sorted(set(outcome) | set(row["missing_outcome_fields"]))
-    condition = row["condition"]
-    if not legacy and ("available_outputs" in fields or "starting_stock" in condition):
-        action = row["event"].get("name")
-        effects = {k: field_effect(k, condition, outcome) for k in fields if k != "available_outputs"}
-        if action in {"finish_work_order", "deliver"}:
-            result = row.get("terminal_result") or {}
-            feedback = {k: result[k] for k in ("task_success", "correct_submission")
-                        if isinstance(result.get(k), bool)}
-            effects["terminal_result"] = ({"kind": "terminal_feedback", "value": feedback}
-                                          if feedback else {"kind": "terminal_action"})
-        else:
-            after = outcome.get("available_outputs")
-            before = condition.get("previously_observed_outputs")
-            if before is None:
-                before = initial_outputs(row)
-            if after is None:
-                effect = {"kind": "observation_unreported"}
-            elif action == "inspect":
-                effect = {"kind": "read_observation", "value": after}
-            elif before is None:
-                effect = {"kind": "state_snapshot", "value": after}
-            else:
-                effect = field_effect("available_outputs", {"previously_observed_outputs": before}, outcome)
-            effects["available_outputs"] = effect
-        return effects
-    if not fields:
-        raise ValueError("No projected outcome field was identified")
-    return {name: field_effect(name, row["condition"], outcome) for name in fields}
+    if row.get("schema") == "public_action_v3":
+        return evidence_effect(row)
+    return legacy_effect(row, legacy=legacy)
 
 
 def group(rows):
     groups = {}
     seen = set()
+    version = None
+    families = {}
+    scopes = {}
     for row in rows:
-        key = row["instance"], row["case"], row["action_id"]
+        current = "effect_event_v3" if row.get("schema") == "public_action_v3" else "effect_event_v2"
+        if version and current != version:
+            raise ValueError("Mixed projection schemas")
+        version = current
+        family = row.get("family")
+        iid = row["instance"]
+        scopes.setdefault(iid, set()).add(family)
+        key = family, iid, row["case"], row["action_id"]
         if key in seen:
             raise ValueError(f"Duplicate step: {key}")
         seen.add(key)
         effect = observed_effect(row)
-        effects = groups.setdefault(row["instance"], {})
+        effects = groups.setdefault((family, iid), {})
         events = effects.setdefault(json_key(effect), {})
         events.setdefault(json_key(row["event"]), []).append(row)
     instances = {}
-    for instance, effects in groups.items():
+    for (family, iid), effects in groups.items():
+        instance = iid if len(scopes[iid]) == 1 else f"{family}/{iid}"
+        families[instance] = family
         buckets = []
         for effect_key, events in sorted(effects.items()):
             leaves = [{"event": json.loads(event_key), "count": len(members), "members": members}
@@ -120,7 +52,19 @@ def group(rows):
             buckets.append({"effect": json.loads(effect_key), "event_buckets": leaves,
                             "count": sum(leaf["count"] for leaf in leaves)})
         instances[instance] = {"buckets": buckets}
-    return {"schema": "effect_event_v2", "instances": instances}
+    result = {"schema": version or "effect_event_v2", "instances": instances}
+    if version == "effect_event_v3":
+        result["families"] = families
+    return result
+
+
+def for_family(data, family):
+    """Select unambiguous instance-local keys for training in one benchmark family."""
+    if data.get("schema") != "effect_event_v3":
+        return data
+    keys = [k for k, v in data["families"].items() if v == family]
+    return {**data, "instances": {k.split("/")[-1]: data["instances"][k] for k in keys},
+            "families": {k.split("/")[-1]: family for k in keys}}
 
 
 def main():

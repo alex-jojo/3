@@ -31,6 +31,9 @@ The effect describes feedback or the difference between recorded values. Individ
         prompt += """
 
 Use condition_statistics computed across all members. Counts use the full bucket as denominator. Missing values are unknown. Return a JSON object with draft (the English paragraph) and condition_ids (the IDs of the minimal action-relevant pre-action facts selected for downstream use). Select only values with count equal to members. Use [] when no informative fact qualifies. Examples and citations do not establish full coverage. Only the selected machine-checked facts will be published as shared conditions."""
+        if bucket.get("schema") == "effect_event_v3":
+            prompt = prompt.replace("Positions are numbered from 1 in state order.",
+                                    "State paths use zero-based JSON Pointer indices. Missing is unknown.")
         bucket = {**bucket, "condition_statistics": support(bucket)}
     return [system, {"role": "user", "content": prompt + "\n\n" + json.dumps(bucket, ensure_ascii=False)}]
 
@@ -49,7 +52,7 @@ def leaves(section):
 def build_tasks(data, instance):
     section = data["instances"][instance]
     schema = data.get("schema")
-    effect_mode = schema in {"effect_event_v1", "effect_event_v2"}
+    effect_mode = schema in {"effect_event_v1", "effect_event_v2", "effect_event_v3"}
     if effect_mode:
         from .effect_buckets import initial_outputs, observed_effect
         entries = ((parent["effect"], leaf, False) for parent in section["buckets"]
@@ -73,6 +76,8 @@ def build_tasks(data, instance):
         fields = ["case", "action_id", "condition", "refs", "missing_outcome_fields"]
         if effect_mode:
             fields.append("outcome")
+        if schema == "effect_event_v3":
+            fields = ["case", "action_id", "condition", "refs", "after_state", "state_diff", "observations", "feedback"]
         evidence = [{k: row[k] for k in fields} for row in rows]
         if schema == "effect_event_v2":
             for member, row in zip(evidence, rows):
@@ -89,6 +94,9 @@ def build_tasks(data, instance):
         label = "effect" if effect_mode else "outcome"
         tasks.append({"id": f"{instance}-{n:03}", "event": leaf["event"], label: value,
                       "evidence": evidence})
+        if schema == "effect_event_v3":
+            tasks[-1]["schema"] = schema
+            tasks[-1]["state_types"] = rows[0].get("state_types", {})
     return tasks
 
 
@@ -96,7 +104,8 @@ def generate_instance(inputs, instance, buckets, output, workers, model_factory,
     system = system_message(inputs)
     source = buckets.read_bytes()
     source_hash = hashlib.sha256(source).hexdigest()
-    tasks = build_tasks(json.loads(source), instance)
+    from .effect_buckets import for_family
+    tasks = build_tasks(for_family(json.loads(source), inputs.family), instance)
     root = output / instance
     root.mkdir(parents=True, exist_ok=True)
     prompt_path = root / "system_prompt.txt"

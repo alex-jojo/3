@@ -51,10 +51,7 @@ only information available before its decision.
 
 MODEL = "Qwen3-8B"
 CONTEXT = 32768
-FAMILIES = {f"{prefix}{number:02d}": family
-            for prefix, family in (("MX", "boolean"), ("GB", "multi_select"),
-                                   ("P", "state_prediction"), ("W", "dependency"))
-            for number in range(1, 13)}
+
 
 
 def model_factory(gpu, port):
@@ -135,7 +132,10 @@ def synthesis_messages(public_context, rows):
 
 def run_instance(inputs, instance, args, factory):
     from .l2_refinement import refine
-    l1_root = args.l1_root or args.output / "L1"
+    from .effect_buckets import for_family
+    data = for_family(json.loads(args.buckets.read_bytes()), inputs.family)
+    scope = inputs.family if data.get("schema") == "effect_event_v3" else ""
+    l1_root = args.l1_root or args.output / "L1" / scope
     if args.l1_root is None:
         for retry in range(3):
             try:
@@ -146,14 +146,15 @@ def run_instance(inputs, instance, args, factory):
                     raise
                 print(instance, "retrying incomplete L1 buckets", flush=True)
     rows = json.loads((l1_root / instance / "skills.json").read_bytes())
-    folder = args.output / "L2" / instance
-    refine(inputs, instance, rows, json.loads(args.buckets.read_bytes()), folder,
+    folder = args.output / "L2" / scope / instance
+    refine(inputs, instance, rows, data, folder,
            factory, args.workers, args.max_reflections)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("instances", nargs="+", choices=FAMILIES)
+    parser.add_argument("instances", nargs="+")
+    parser.add_argument("--family", help="Disambiguate benchmark instance IDs")
     parser.add_argument("--gpu", type=int, required=True)
     parser.add_argument("--port", type=int, required=True, help="Local vLLM port for the supplied GPU")
     parser.add_argument("--buckets", type=Path, required=True)
@@ -163,18 +164,27 @@ def main():
     parser.add_argument("--max-reflections", type=int, choices=range(4), default=3)
     args = parser.parse_args()
     from skill_experiments.family_inputs import FamilyInputs
+    from .python_triples import resolve
+    families = json.loads(args.buckets.read_bytes()).get("families", {})
+    for iid in args.instances:
+        if args.family and iid in families and families[iid] != args.family:
+            parser.error(f"{iid} belongs to {families[iid]} in the supplied buckets")
     factory = model_factory(args.gpu, args.port)
     args.output.mkdir(parents=True, exist_ok=True)
     results = {}
     for instance in args.instances:
+        family = None
         try:
-            inputs = FamilyInputs(FAMILIES[instance], instance)
+            family, _ = resolve(instance, args.family or families.get(instance))
+            inputs = FamilyInputs(family, instance)
             run_instance(inputs, instance, args, factory)
             results[instance] = {"status": "completed"}
         except Exception as exc:
             print(instance, repr(exc), flush=True)
             results[instance] = {"status": "failed", "error": repr(exc)}
-        dump(args.output / f"gpu{args.gpu}-status.json", results)
+        status_root = args.output / family if families and family else args.output
+        status_root.mkdir(parents=True, exist_ok=True)
+        dump(status_root / f"gpu{args.gpu}-status.json", results)
     return int(any(row["status"] == "failed" for row in results.values()))
 
 
