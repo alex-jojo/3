@@ -37,6 +37,24 @@ of citations. For P01 it also checks the reported color differences against comp
 boards. Each completed `evidence/<case>.json` contains the original trajectory, indexed events,
 and validated triples. `summary.json` records the counts after extraction finishes.
 
+### Induce skills from effect and event buckets
+
+Group projected JSONL rows with one recorded action per row. Each row includes an
+instance, case, action ID, condition, event, outcome, missing outcome fields, and
+evidence references. Supply the port of a local vLLM server serving Qwen3-8B with
+a 32,768-token context on the indicated GPU.
+
+```sh
+python -m algorithm.effect_buckets projected-triples.jsonl effect-buckets.json
+python -m algorithm.synthesize_skills P01 --gpu 3 --port 19213 \
+  --buckets effect-buckets.json --output runs/bucket-synthesis
+```
+
+The runner supports MX01, GB01, P01, and W01. Use `--l1-root` to reuse a
+directory containing `<instance>/skills.json` from the same buckets. The runner
+stores model calls, candidate policies, replay verdicts, and the selected
+`SKILL.md` under `L2/<instance>/`.
+
 ### Score a frozen skill
 
 Set the evaluation endpoint and served model with the shared evaluator options or environment variables.
@@ -48,5 +66,5 @@ python -m skill_experiments eval boolean MX01 skill_state --skill-file runs/skil
 ### Run the offline tests
 
 ```sh
-python -m unittest algorithm.test_skill_state algorithm.test_skill_state_triples
+python -m unittest algorithm.test_skill_state algorithm.test_skill_state_triples algorithm.test_l2_refinement
 ```
