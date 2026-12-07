@@ -50,7 +50,14 @@ python -m algorithm.synthesize_skills P01 --gpu 3 --port 19213 \
   --buckets effect-buckets.json --output runs/bucket-synthesis
 ```
 
-The runner supports MX01, GB01, P01, and W01. Use `--l1-root` to reuse a
+The runner supports instances 01–12 in each of MX, GB, P, and W.
+Generate and audit the four family input files with
+
+```sh
+python -m algorithm.prepare_suite runs/effect-suite-inputs
+```
+
+Use `--l1-root` to reuse a
 directory containing `<instance>/skills.json` from the same buckets. The runner
 stores model calls, candidate policies, replay verdicts, and the selected
 `SKILL.md` under `L2/<instance>/`.
