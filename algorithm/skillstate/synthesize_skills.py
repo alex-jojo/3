@@ -9,6 +9,7 @@ from pathlib import Path
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
+from .task_effects import PUBLIC_SCHEMAS
 from .bucket_skills import dump, generate_instance
 from .l1_support import support
 
@@ -134,7 +135,7 @@ def run_instance(inputs, instance, args, factory):
     from .l2_refinement import refine
     from .effect_buckets import for_family
     data = for_family(json.loads(args.buckets.read_bytes()), inputs.family)
-    scope = inputs.family if data.get("schema") == "effect_event_v3" else ""
+    scope = inputs.family if data.get("schema") in PUBLIC_SCHEMAS else ""
     l1_root = args.l1_root or args.output / "L1" / scope
     if args.l1_root is None:
         for retry in range(3):

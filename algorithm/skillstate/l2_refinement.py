@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from .bucket_skills import build_tasks, dump
 from . import channel_replay
+from .task_effects import PUBLIC_SCHEMAS, SEMANTIC_SCHEMA
 from .l1_support import encode, support
 
 PROPOSE = """Propose one coherent operational skill for this environment from the L1
@@ -106,7 +107,8 @@ def object_schema(properties):
 
 def effect_is_testable(effect):
     if channel_replay.public_effect(effect):
-        return bool(effect.get("feedback") or effect.get("observations") or effect.get("state", {}).get("compared"))
+        return bool(effect.get("feedback") or effect.get("observations") or effect.get("state", {}).get("compared")
+                    or effect.get("state", {}).get("kind") in channel_replay.TRANSFORMS)
     known = {"feedback", "position_diff", "set_diff", "read_observation", "state_snapshot", "terminal_feedback"}
     return bool(effect) and all(v["kind"] in known for v in effect.values())
 
@@ -369,7 +371,7 @@ def invalid_constant(token):
 def prediction_schema(value, field=""):
     """Expose representation types, without exposing feedback values or array lengths."""
     if not field and channel_replay.public_effect(value):
-        return channel_replay.effect_schema()
+        return channel_replay.effect_schema(value.get("state", {}).get("kind"))
     if field == "kind":
         return {"type": "string", "enum": [value]}
     if isinstance(value, dict):
@@ -472,6 +474,10 @@ def assess_record(record, rules, answers, overrides):
     return {**record, "assessments": assessments, "prediction": prediction, "verdict": verdict, "reason": reason}
 
 
+def replay_event(record):
+    return record.get("task_event", record["source"]["event"])
+
+
 def verify(context, policy, records, factory, folder, instance, workers):
     if len({r["record_id"] for r in records}) != len(records):
         raise ValueError("Verification requires unique record IDs")
@@ -480,13 +486,13 @@ def verify(context, policy, records, factory, folder, instance, workers):
     shapes = defaultdict(list)
     for record in records:
         if effect_is_testable(record["effect"]):
-            key = encode(record["source"]["event"])
+            key = encode(replay_event(record))
             shape = prediction_schema(record["effect"])
             if shape not in shapes[key]:
                 shapes[key].append(shape)
 
     def replay(record):
-        event = record["source"]["event"]
+        event = replay_event(record)
         key = encode(event)
         rules = [r for r in policy["rules"] if matches(r["event"], event)]
         if not rules:
@@ -526,6 +532,9 @@ def verify(context, policy, records, factory, folder, instance, workers):
             instruction = REPLAY[:REPLAY.index("For position_diff")] + (
                 "Use zero-based JSON Pointer paths. Predict state changes, observations and feedback "
                 "independently. Return an object keyed by every supplied rule ID.")
+        if "task_event" in record:
+            instruction += ("\nPredict the task effect. A level_delta gives the signed change at each tank. "
+                            "A permutation gives the zero-based input slot for each output slot.")
         answers = request(factory, path, messages(context, instruction, payload), object_schema(specs), validate,
                          {"endpoint": "extraction", "phase": "verification", "instance": instance,
                           "case": record["source"]["case"], "record_id": record["record_id"]})
@@ -568,6 +577,8 @@ def prepare(rows, data, instance):
             records.append({"record_id": f"{member['case']}/{member['action_id']}",
                             "bucket_id": bucket["id"], "condition": member["condition"],
                             "source": source, "effect": bucket["effect"]})
+            if data.get("schema") == SEMANTIC_SCHEMA:
+                records[-1]["task_event"] = bucket["event"]
     return cards, [{"event": json.loads(key), "buckets": buckets} for key, buckets in contrasts.items()], records
 
 
@@ -596,7 +607,7 @@ def render(policy):
 def verification_by_event(report):
     summary = {}
     for record in report["records"]:
-        event = record["source"]["event"]
+        event = replay_event(record)
         key = encode(event)
         if key not in summary:
             summary[key] = {"event": event, "support": 0, "conflict": 0, "unknown": 0,
@@ -665,7 +676,7 @@ def restore_exact_events(previous, current, cards):
     by_event = defaultdict(list)
     old_rows = {r["record_id"]: r for r in previous["report"]["records"]}
     for row in current["report"]["records"]:
-        by_event[encode(row["source"]["event"])].append(row)
+        by_event[encode(replay_event(row))].append(row)
     restored = set()
     for event, rows in by_event.items():
         if not any(r["record_id"] in lost for r in rows):
@@ -675,7 +686,7 @@ def restore_exact_events(previous, current, cards):
                or (r["verdict"] != "conflict" and old_rows[r["record_id"]]["verdict"] == "conflict")
                for r in rows):
             continue
-        concrete = rows[0]["source"]["event"]
+        concrete = replay_event(rows[0])
         if any(matches(rule["event"], concrete) and rule["event"] != concrete
                for version in (previous, current) for rule in version["policy"]["rules"]):
             continue
@@ -694,14 +705,14 @@ def restore_exact_events(previous, current, cards):
     new_priorities = override_closure(rules)
     for event, rows in by_event.items():
         source = previous if event in restored else current
-        concrete = rows[0]["source"]["event"]
+        concrete = replay_event(rows[0])
         scoped = [r for r in rules if matches(r["event"], concrete)]
         if scoped != [r for r in source["policy"]["rules"] if matches(r["event"], concrete)]:
             return None
         priorities = override_closure(source["policy"]["rules"])
         if any(new_priorities[r["id"]] != priorities[r["id"]] for r in scoped):
             return None
-    rows = [old_rows[r["record_id"]] if encode(r["source"]["event"]) in restored else r
+    rows = [old_rows[r["record_id"]] if encode(replay_event(r)) in restored else r
             for r in current["report"]["records"]]
     report = replay_report(rows)
     counts = report["counts"]
@@ -741,7 +752,7 @@ def reflection_payload(inputs, instance, policy, report, cards, model, summary, 
         cited = {bucket_id for rule in policy["rules"] if rule["id"] in checked
                  for bucket_id in [*supporting(rule), *rule.get("contrast_buckets", [])]}
         for card in cards:
-            if card["event"] == failure["source"]["event"] or card["bucket_id"] in cited:
+            if card["event"] == replay_event(failure) or card["bucket_id"] in cited:
                 related[card["bucket_id"]] = card
         trial["related_l1_cards"] = list(related.values())
         trial["deferred_record_ids"].remove(failure["record_id"])
@@ -770,9 +781,13 @@ def refine(inputs, instance, rows, data, folder, factory, workers, max_reflectio
     schema = scoped_policy_schema(cards)
     validate = lambda value: validate_policy(scope_candidate_priorities(value), cards)
     proposal, reflection = PROPOSE, REFLECT
-    if data.get("schema") == "effect_event_v3":
+    if data.get("schema") in PUBLIC_SCHEMAS:
         instructions = ("\nUse opening facts and the recorded pre-action state. State paths use zero-based JSON "
                         "Pointers. Predict supported channels independently. Missing fields are unknown.")
+        if data.get("schema") == SEMANTIC_SCHEMA:
+            instructions += (" Predict the task-level event and effect shared by the bucket. Raw evidence can differ "
+                             "across members. A level_delta lists signed changes in tank order. A permutation lists "
+                             "the zero-based input slot for each output slot.")
         proposal = proposal.replace(LEGACY_INVENTORY, instructions)
         reflection = reflection.replace(LEGACY_INVENTORY, instructions)
     prompt = messages(inputs.pyramid_context, proposal, {"l1_cards": cards, "cross_bucket_contrast": contrasts})

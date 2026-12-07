@@ -2,6 +2,7 @@
 from jsonschema import Draft7Validator
 
 from .state_diff import canonical
+from .task_effects import TRANSFORMS, state_path
 
 CHANNELS = ("state", "observations", "feedback")
 
@@ -12,14 +13,14 @@ def public_effect(value):
     for name, field in value.items():
         if not isinstance(field, dict):
             continue
-        if name == "state" and field.get("kind") == "state_diff":
+        if name == "state" and field.get("kind") in {"state_diff", *TRANSFORMS}:
             return True
         if name in CHANNELS[1:] and field.get("kind") == name and isinstance(field.get("value"), dict):
             return True
     return False
 
 
-def effect_schema():
+def effect_schema(state_kind=None):
     """One grammar for every public event, independent of its observed answers."""
     path = {"type": "string", "pattern": "^($|/)"}
     items = []
@@ -32,6 +33,12 @@ def effect_schema():
                             "compared": {"type": "boolean"}, "missing": {"type": "array", "items": {
                                 "type": "object", "required": ["path", "op"], "additionalProperties": False,
                                 "properties": {"path": path, "op": {"enum": ["missing_before", "missing_after"]}}}}}}
+    if state_kind in TRANSFORMS:
+        item = {"type": "integer"}
+        if state_kind == "permutation":
+            item["minimum"] = 0
+        state = {"type": "object", "required": ["kind", "value"], "additionalProperties": False,
+                 "properties": {"kind": {"enum": [state_kind]}, "value": {"type": "array", "items": item}}}
     props = {"state": state}
     for k in CHANNELS[1:]:
         props[k] = {"type": "object", "required": ["kind", "value"], "additionalProperties": False,
@@ -39,23 +46,29 @@ def effect_schema():
     return {"type": "object", "minProperties": 1, "properties": props, "additionalProperties": False}
 
 
-VALIDATOR = Draft7Validator(effect_schema())
+VALIDATORS = {kind: Draft7Validator(effect_schema(kind)) for kind in (None, *TRANSFORMS)}
 
 
 def check_prediction(prediction):
-    error = next(VALIDATOR.iter_errors(prediction), None)
+    kind = prediction.get("state", {}).get("kind") if isinstance(prediction.get("state"), dict) else None
+    validator = VALIDATORS.get(kind, VALIDATORS[None])
+    error = next(validator.iter_errors(prediction), None)
     if error:
         raise ValueError(f"Invalid channel prediction at {list(error.path)}: {error.message}")
 
 
-def channel_values(effect, observed, source):
+def channel_values(effect, observed, source, scope=None):
     """Mask unobserved fields before comparing rules or comparing with the record."""
     values = {}
     state = observed.get("state", {})
-    if state.get("compared") and "state" in effect and effect["state"].get("compared", True):
+    if state.get("kind") in TRANSFORMS and "state" in effect:
+        values["state"] = effect["state"]
+    elif state.get("compared") and "state" in effect and effect["state"].get("compared", True):
         unknown = [e["path"] for e in state["missing"]]
         observed_paths = [e["path"] for e in source["state_diff"] if not e["op"].startswith("missing_")]
         def visible(path):
+            if scope and path != scope and not path.startswith(scope + "/"):
+                return False
             if any(path == p or path.startswith(p + "/") for p in unknown):
                 return False
             if source.get("complete_transition"):
@@ -74,7 +87,8 @@ def channel_values(effect, observed, source):
 def assess(record, rules, answers, overrides):
     observed = record["effect"]
     source = record["source"]
-    truth = channel_values(observed, observed, source)
+    scope = state_path(source) if "task_event" in record else None
+    truth = channel_values(observed, observed, source, scope)
     shadowed = set().union(*(overrides[r] for r, a in answers.items() if a["applies"] == "yes"))
     active = {k: [] for k in truth}
     uncertain = {k: [] for k in truth}
@@ -102,7 +116,7 @@ def assess(record, rules, answers, overrides):
                 (labels if applies == "yes" else possible_labels).add(choice)
         if prediction is not None:
             check_prediction(prediction)
-        values = channel_values(prediction or {}, observed, source)
+        values = channel_values(prediction or {}, observed, source, scope)
         per_rule = {}
         for k, actual in truth.items():
             predicted = values.get(k)

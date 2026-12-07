@@ -19,9 +19,16 @@ Each public action produces one `public_action_v3` row. Automatic end checks are
 - `observations` stores returned information, including inventory reads. A read can occur alongside a separately observed state transition.
 - `feedback` stores immediate and terminal outcomes with their timing. A final reward is attached once. A classification submission can have feedback alone.
 
-The [diff engine](state_diff.py) compares objects recursively, preserves the order and multiplicity of sequences, and supports declared sets and bit sequences. Use the public input mappings to describe new receipt layouts and collection types. Unknown receipt values remain observations. Unrecognized envelope paths appear in the audit. The raw pre-action and after-state values stay with each member. The bucket key uses the observed changes, missing scopes, observations and feedback, followed by the exact event. Equal state fields do not split buckets by their values.
+The [diff engine](state_diff.py) compares objects recursively, preserves the order and multiplicity of sequences, and supports declared sets and bit sequences. Use the public input mappings to describe new receipt layouts and collection types. Unknown receipt values remain observations. Unrecognized envelope paths appear in the audit. The raw pre-action and after-state values stay with each member. The `task_effect_event_v4` buckets group within each instance by task effect and semantic action. Members retain the original action, complete state difference, observations, feedback and source references. [task_effects.py](task_effects.py) defines the following profiles.
 
-`runs/effects/input-summary.json` reports training cases, actions, buckets, missing state fields, unmapped paths and separately verifiable state, observation and feedback counts per family/instance. These counts measure public evidence availability. Model performance requires a separate evaluation.
+- Boolean uses the submitted label and correctness. Gift-box uses the tool, item and immediate reward.
+- Board uses the button and changed bits. Tank uses the valve and the signed change at each tank. Queue editor uses the key and the zero-based input positions in output order. Railway uses the key and added or removed tracks.
+- Dependency uses the operation and output additions or removals. Inventory reads use the returned stock. A first reported inventory without a baseline remains a snapshot. Submission uses the reported success or correctness. A matching work-order ID stays in the evidence. A misdirected argument stays in the action key.
+- Meeting room keeps the device and requested setting. Onboarding keeps the section and submitted field names, representing an exact match to its public reference by field name. Supplier review keeps the check or report decision and submitted checks, binds evidence IDs to their prior inspections, and preserves duplicate checks. These interactive tasks retain immediate reward and reported terminal success. Supplier inspections also retain the returned finding.
+
+L1 compares pre-action conditions inside each group. L2 matches rules to the same semantic event and scores the group's task effect. Raw member receipts remain available when reviewing a disagreement.
+
+`runs/effects/input-summary.json` reports training cases, actions, buckets, missing state fields, unmapped paths and separately verifiable state, observation and feedback counts per family/instance. It also reports singleton buckets, buckets spanning multiple cases, and actions with a verifiable task effect after applying the profile. Model performance requires a separate evaluation.
 
 ## Synthesize a skill
 
@@ -32,7 +39,7 @@ python -m algorithm.skillstate.synthesize_skills P01 --gpu 3 --port 19213 \
   --buckets runs/effects/state_prediction/P-buckets.json --output runs/synthesis
 ```
 
-L1 and L2 outputs use `L1/<family>/<instance>/` and `L2/<family>/<instance>/` for v3. To reuse L1 cards, pass the directory containing `<instance>/skills.json` via `--l1-root`. Use a fresh output directory for new inputs. Archived v1 and v2 bucket files retain their original interpretation.
+L1 and L2 outputs use `L1/<family>/<instance>/` and `L2/<family>/<instance>/` for v3 and v4. To reuse L1 cards, pass the directory containing `<instance>/skills.json` via `--l1-root`. Use a fresh output directory for new inputs. Archived v1, v2 and v3 bucket files retain their original interpretation.
 
 L2 replay reports a verdict per observed channel and one verdict per action. A channel without testable evidence remains unknown. Missing state scopes are excluded from state comparisons. A contradiction on an observed channel is a conflict. Action support requires agreement on all testable channels. Replay uses the pre-action condition and event, hiding the submitted label for label decisions.
 

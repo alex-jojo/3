@@ -122,6 +122,7 @@ def extract_steps(family, instance, case, events):
     complete_snapshots = family == "state_prediction"
     prior_observations = {}
     prior_obs_refs = {}
+    inspection_evidence, inspection_refs = {}, {}
     for index, ident in enumerate(ids):
         raw = events[ident]
         ptr = child("", ident)
@@ -176,6 +177,9 @@ def extract_steps(family, instance, case, events):
                        after_complete=complete_snapshots and "after" in step) if (
                            diff_before or diff_after or "before" in step and "after" in step) else []
         condition = {"opening": opening, "state": before}
+        if inspection_evidence and operation == "submit_report":
+            condition["inspection_evidence"] = dict(inspection_evidence)
+            before_refs["inspection_evidence"] = dict(inspection_refs)
         if prior_observations:
             condition["previous_observations"] = prior_observations
         unknown = set(step) - {"step", "action", "before", "after", "reward", "feedback", "outcome", "observation"} - INLINE_ACTION
@@ -192,6 +196,12 @@ def extract_steps(family, instance, case, events):
                "refs": {"event": action_ref, "before": before_refs, "opening": {k: child("", k) for k in opening},
                         "previous_observations": prior_obs_refs, "outcome": refs},
                "unmapped_paths": unmapped_paths}
+        if family == "multi_select" and instance[:-2] == "PR" and operation == "inspect":
+            receipt = obs.get("observation.evidence_id")
+            if receipt is not None and "observation.check_id" in obs:
+                inspection_evidence[receipt] = obs["observation.check_id"]
+                inspection_refs[receipt] = {k: refs["observations/observation." + k]
+                                            for k in ("check_id", "evidence_id")}
         previous = state
         previous_refs = {k: refs.get("state/" + k, refs.get("state")) for k in state}
         prior_observations = obs

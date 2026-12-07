@@ -1,5 +1,6 @@
 """Count recorded pre-action facts and verify claims before publishing a bucket skill."""
 import json
+from .task_effects import PUBLIC_SCHEMAS
 from collections import Counter
 
 
@@ -25,7 +26,7 @@ def support(bucket):
                        "values": [{"id": f"f{len(fields)+1}v{n}", "value": json.loads(v), "count": count}
                                   for n, (v, count) in enumerate(sorted(counts.items()), 1)]})
 
-    public = bucket.get("schema") == "effect_event_v3"
+    public = bucket.get("schema") in PUBLIC_SCHEMAS
     for path in sorted(set().union(*(r.keys() for r in rows))):
         label = ".".join(path)
         values = [r.get(path) for r in rows]

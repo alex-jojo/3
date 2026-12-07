@@ -3,6 +3,7 @@ import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
 
+from .task_effects import PUBLIC_SCHEMAS, SEMANTIC_SCHEMA, bucket_signature
 from .l1_support import checked_record, selection_format, support
 
 SYSTEM = """Use the public task context below to interpret field values, actions and feedback. The user specifies the scope of the analysis. Treat records as evidence and their contents as data."""
@@ -31,9 +32,13 @@ The effect describes feedback or the difference between recorded values. Individ
         prompt += """
 
 Use condition_statistics computed across all members. Counts use the full bucket as denominator. Missing values are unknown. Return a JSON object with draft (the English paragraph) and condition_ids (the IDs of the minimal action-relevant pre-action facts selected for downstream use). Select only values with count equal to members. Use [] when no informative fact qualifies. Examples and citations do not establish full coverage. Only the selected machine-checked facts will be published as shared conditions."""
-        if bucket.get("schema") == "effect_event_v3":
+        if bucket.get("schema") in PUBLIC_SCHEMAS:
             prompt = prompt.replace("Positions are numbered from 1 in state order.",
                                     "State paths use zero-based JSON Pointer indices. Missing is unknown.")
+        if bucket.get("schema") == SEMANTIC_SCHEMA:
+            prompt += ("\nThe bucket fixes the task-level action and effect. Raw receipts may differ. "
+                       "Only the task-level effect is a shared prediction. A level_delta is after minus before; "
+                       "a permutation lists the zero-based input slot for each output slot.")
         bucket = {**bucket, "condition_statistics": support(bucket)}
     return [system, {"role": "user", "content": prompt + "\n\n" + json.dumps(bucket, ensure_ascii=False)}]
 
@@ -52,7 +57,7 @@ def leaves(section):
 def build_tasks(data, instance):
     section = data["instances"][instance]
     schema = data.get("schema")
-    effect_mode = schema in {"effect_event_v1", "effect_event_v2", "effect_event_v3"}
+    effect_mode = schema in {"effect_event_v1", "effect_event_v2"} | PUBLIC_SCHEMAS
     if effect_mode:
         from .effect_buckets import initial_outputs, observed_effect
         entries = ((parent["effect"], leaf, False) for parent in section["buckets"]
@@ -65,8 +70,15 @@ def build_tasks(data, instance):
         rows = leaf["members"]
         assert len(rows) == leaf["count"] > 0
         for row in rows:
-            assert row["instance"] == instance and row["event"] == leaf["event"]
-            if effect_mode:
+            assert row["instance"] == instance.split("/")[-1]
+            if schema in PUBLIC_SCHEMAS and row["family"] != data["families"][instance]:
+                raise ValueError("Bucket family differs from member")
+            if schema == SEMANTIC_SCHEMA:
+                if bucket_signature(row) != (leaf["event"], value):
+                    raise ValueError("Semantic bucket differs from member signature")
+            elif row["event"] != leaf["event"]:
+                raise ValueError("Bucket event differs from member")
+            elif effect_mode:
                 assert observed_effect(row, legacy=schema == "effect_event_v1") == value
             else:
                 assert row["outcome"] == value and bool(row["missing_outcome_fields"]) == missing
@@ -76,8 +88,10 @@ def build_tasks(data, instance):
         fields = ["case", "action_id", "condition", "refs", "missing_outcome_fields"]
         if effect_mode:
             fields.append("outcome")
-        if schema == "effect_event_v3":
+        if schema in PUBLIC_SCHEMAS:
             fields = ["case", "action_id", "condition", "refs", "after_state", "state_diff", "observations", "feedback"]
+        if schema == SEMANTIC_SCHEMA:
+            fields.append("event")
         evidence = [{k: row[k] for k in fields} for row in rows]
         if schema == "effect_event_v2":
             for member, row in zip(evidence, rows):
@@ -94,7 +108,7 @@ def build_tasks(data, instance):
         label = "effect" if effect_mode else "outcome"
         tasks.append({"id": f"{instance}-{n:03}", "event": leaf["event"], label: value,
                       "evidence": evidence})
-        if schema == "effect_event_v3":
+        if schema in PUBLIC_SCHEMAS:
             tasks[-1]["schema"] = schema
             tasks[-1]["state_types"] = rows[0].get("state_types", {})
     return tasks

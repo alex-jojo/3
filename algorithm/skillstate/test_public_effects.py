@@ -10,6 +10,7 @@ from .effect_buckets import for_family, group, observed_effect
 from .l2_refinement import assess_record, prepare, scoped_policy_schema, validate_policy, verify
 from .public_steps import extract_steps
 from .state_diff import diff
+from .task_effects import bucket_signature
 from jsonschema import Draft7Validator
 
 
@@ -128,7 +129,85 @@ class PublicEffectsTests(unittest.TestCase):
             report = json.loads((output / "round-0/verification.json").read_bytes())
             self.assertEqual(report["channel_counts"]["state"]["support"], 1)
 
-    def test_label_replay_from_v3_buckets_hides_submitted_label(self):
+    def test_task_effect_preserves_direction_but_excludes_clock(self):
+        def board(case, before, after, clock):
+            return next(extract_steps("state_prediction", "P01", case, {"step/1": {
+                "before": {"colors": before, "remaining_clicks": clock}, "action": {"name": "click", "button": "D"},
+                "after": {"colors": after, "remaining_clicks": clock - 1}}}))
+        rows = [board("A", "10", "00", 2), board("B", "11", "01", 4), board("C", "01", "11", 2)]
+        tasks = build_tasks(group(rows), "P01")
+        self.assertEqual(sorted(len(t["evidence"]) for t in tasks), [1, 2])
+        self.assertNotEqual(observed_effect(rows[0]), observed_effect(rows[1]))
+
+    def test_tank_and_queue_transforms_are_replayable(self):
+        cases = [("TK01", {"valve": "V1"}, [2, 4], [3, 3], [8, 5], [9, 4], [1, -1]),
+                 ("Q01", {"key": "K1"}, ["A", "B"], ["B", "A"], ["C", "D"], ["D", "C"], [1, 0])]
+        for iid, event, before, after, other_before, other_after, expected in cases:
+            rows = [next(extract_steps("state_prediction", iid, str(i), {"step/1": {
+                "before": b, "action": event, "after": a}}))
+                for i, (b, a) in enumerate([(before, after), (other_before, other_after)])]
+            data = group(rows)
+            tasks = build_tasks(data, iid)
+            self.assertEqual(len(tasks), 1)
+            _, _, records = prepare([{"bucket": tasks[0], "skill": "Observed change."}], data, iid)
+            effect = tasks[0]["effect"]
+            self.assertEqual(effect["state"]["value"], expected)
+            for prediction, verdict in [(effect, "support"), ({"state": {**effect["state"], "value": expected[::-1]}}, "conflict")]:
+                rule = {"id": "r", "result": {"fixed": prediction}}
+                answer = {"r": {"applies": "yes", "reason": "Applicable"}}
+                self.assertEqual(assess_record(records[0], [rule], answer, {"r": set()})["verdict"], verdict)
+
+    def test_receipts_and_report_arguments_are_scoped_to_the_case(self):
+        def episode(case, ref, citation):
+            return list(extract_steps("multi_select", "PR01", case, {
+                "initial": {"application": {"application_id": case}},
+                "step/1": {"action": {"tool": "inspect", "arguments": {"application_id": case, "check_id": "B"}},
+                           "observation": {"observation": {"evidence_id": ref, "check_id": "B", "finding": "ok"}}},
+                "step/2": {"action": {"tool": "submit_report", "arguments": {"application_id": case,
+                           "report": {"decision": "approve", "checks": [{"check_id": "B", "evidence_id": citation}]}}}},
+                "outcome": {"task_success": True}}))
+        a, b, c = episode("A", "V1", "V1"), episode("B", "V9", "V9"), episode("C", "V1", "V8")
+        self.assertEqual(bucket_signature(a[-1]), bucket_signature(b[-1]))
+        self.assertNotEqual(bucket_signature(a[-1]), bucket_signature(c[-1]))
+        data = group(a + b + c)
+        tasks = build_tasks(data, "PR01")
+        legacy = [{**r, "condition": {k: v for k, v in r["condition"].items() if k != "inspection_evidence"}}
+                  for r in reversed(a + b + c)]
+        self.assertEqual([(t["event"], t["effect"]) for t in tasks],
+                         [(t["event"], t["effect"]) for t in build_tasks(group(legacy), "PR01")])
+        _, _, records = prepare([{"bucket": t, "skill": "Evidence."} for t in tasks], data, "PR01")
+        self.assertTrue(all(r["source"]["event"]["arguments"]["application_id"] == r["source"]["case"]
+                            for r in records))
+        self.assertTrue(all("application_id" not in r["task_event"].get("arguments", {}) for r in records))
+
+    def test_replay_uses_task_event_and_keeps_raw_member_action(self):
+        rows = []
+        for case, contact in (("A", "Ann"), ("B", "Bob")):
+            rows.extend(extract_steps("multi_select", "OL01", case, {
+                "work_order": {"reference": {"contact": contact}},
+                "step/1": {"action": {"tool": "write_section", "arguments": {
+                    "section": "b", "fields": {"contact": contact}}}, "reward": 1}}))
+        data = group(rows)
+        tasks = build_tasks(data, "OL01")
+        self.assertEqual(len(tasks), 1)
+        cards, _, records = prepare([{"bucket": tasks[0], "skill": "Match the reference."}], data, "OL01")
+        event = cards[0]["event"]
+        self.assertEqual(event["arguments"]["fields"]["contact"], {"reference": "contact"})
+        self.assertEqual([r["source"]["event"]["arguments"]["fields"]["contact"] for r in records], ["Ann", "Bob"])
+        test = self
+        class Judge:
+            settings = SimpleNamespace(extraction_tokens=128)
+            def generate(self, messages, *args, **kwargs):
+                payload = json.loads(messages[-1]["content"].rsplit("\n\n", 1)[1])
+                test.assertEqual(payload["event"], event)
+                return SimpleNamespace(skill=lambda: '{"r1":{"applies":"yes","reason":"Matches."}}')
+        rule = {"id": "r", "when": "Field matches reference", "event": event,
+                "result": {"fixed": cards[0]["effect"]}, "overrides": []}
+        with TemporaryDirectory() as folder:
+            report = verify("", {"rules": [rule]}, records, lambda path: Judge(), Path(folder), "OL01", 1)
+        self.assertEqual(report["counts"]["support"], 2)
+
+    def test_label_replay_from_semantic_buckets_hides_submitted_label(self):
         rows = project("boolean", "MX01", {"input": {"text": "example"}, "submitted": "labelA",
                                             "feedback": {"correct": True}})
         data = group(rows)

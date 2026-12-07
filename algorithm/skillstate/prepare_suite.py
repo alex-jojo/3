@@ -8,6 +8,7 @@ from pathlib import Path
 from .bucket_skills import build_tasks, dump
 from .effect_buckets import group, observed_effect
 from .python_triples import catalog, run
+from .task_effects import TRANSFORMS
 
 
 def audit(rows, data, instance, count):
@@ -28,7 +29,20 @@ def audit(rows, data, instance, count):
         channels["any"] += bool(comparable or row["observations"] or row["feedback"])
         missing.update(e["op"] for e in row["state_diff"] if e["op"].startswith("missing_"))
         unmapped.update(row["unmapped_paths"])
-    return {"cases": 20, "actions": count, "buckets": len(tasks), "verifiable_actions": dict(channels),
+    target_counts = Counter(dict.fromkeys(("state", "observations", "feedback", "any"), 0))
+    for task in tasks:
+        effect = task["effect"]
+        state = effect.get("state", {})
+        available = [k for k in ("observations", "feedback") if effect.get(k)]
+        if state.get("compared") or state.get("kind") in TRANSFORMS:
+            available.append("state")
+        if available:
+            available.append("any")
+        for k in available:
+            target_counts[k] += len(task["evidence"])
+    return {"singleton_buckets": sum(len(t["evidence"]) == 1 for t in tasks),
+            "cross_case_buckets": sum(len({m["case"] for m in t["evidence"]}) > 1 for t in tasks),
+            "verifiable_task_effects": dict(target_counts), "cases": 20, "actions": count, "buckets": len(tasks), "verifiable_actions": dict(channels),
             "missing_state_fields": dict(missing), "unmapped_paths": dict(unmapped)}
 
 
