@@ -13,6 +13,7 @@ dependencies = ["jsonschema>=3.2"]
 py-modules = ["state_transition_protocol"]
 packages = [
     "algorithm",
+    "algorithm.skillstate",
     "bool",
     "code_review_routing_pilot",
     "component_upgrade_env",

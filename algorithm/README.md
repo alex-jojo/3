@@ -39,28 +39,7 @@ and validated triples. `summary.json` records the counts after extraction finish
 
 ### Induce skills from effect and event buckets
 
-Group projected JSONL rows with one recorded action per row. Each row includes an
-instance, case, action ID, condition, event, outcome, missing outcome fields, and
-evidence references. Supply the port of a local vLLM server serving Qwen3-8B with
-a 32,768-token context on the indicated GPU.
-
-```sh
-python -m algorithm.effect_buckets projected-triples.jsonl effect-buckets.json
-python -m algorithm.synthesize_skills P01 --gpu 3 --port 19213 \
-  --buckets effect-buckets.json --output runs/bucket-synthesis
-```
-
-The runner supports instances 01–12 in each of MX, GB, P, and W.
-Generate and audit the four family input files with
-
-```sh
-python -m algorithm.prepare_suite runs/effect-suite-inputs
-```
-
-Use `--l1-root` to reuse a
-directory containing `<instance>/skills.json` from the same buckets. The runner
-stores model calls, candidate policies, replay verdicts, and the selected
-`SKILL.md` under `L2/<instance>/`.
+See the [SkillState pipeline](skillstate/README.md) for input preparation and L1/L2 synthesis.
 
 ### Score a frozen skill
 
@@ -73,5 +52,5 @@ python -m skill_experiments eval boolean MX01 skill_state --skill-file runs/skil
 ### Run the offline tests
 
 ```sh
-python -m unittest algorithm.test_skill_state algorithm.test_skill_state_triples algorithm.test_l2_refinement
+python -m unittest algorithm.test_skill_state algorithm.test_skill_state_triples algorithm.skillstate.test_l2_refinement
 ```

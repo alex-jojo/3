@@ -1,0 +1,797 @@
+"""Refine an L2 policy against recorded training steps, retaining the best candidate."""
+import hashlib
+import json
+from jsonschema import Draft7Validator
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+
+from .bucket_skills import build_tasks, dump
+from .l1_support import encode, support
+
+PROPOSE = """Propose one coherent operational skill for this environment from the L1
+cards and cross-bucket contrasts. Each rule must describe its applicability and
+the concrete action or predicted result. Use stable rule IDs and cite supporting
+bucket IDs. Resolve competing decisions in one explicit order where evidence
+supports an order. Incorrect feedback only excludes the submitted label for that
+case. Common conditions and absence of counterexamples do not establish necessity
+or sufficiency. Preserve undecided cases. Read observations, processing changes
+and terminal feedback have distinct meanings. Generalize only as far as the
+records support. Return JSON with rules and unresolved (strings). Give each rule an id, an event,
+a pre-action condition in "when", a "result", supporting_buckets, contrast_buckets, and overrides
+(rule IDs, or []). Use {"fixed": <effect object>} for a constant prediction,
+including positive and negative feedback. For a state-dependent prediction use
+{"derive": "<exact procedure to compute the effect from the pre-action state>"}.
+Array order has no precedence. Do not use record identifiers as predicates.
+These fields are the operational policy that will be published and verified.
+If a concrete combination of pre-action conditions has no recorded example,
+describe it in unresolved as "Untested condition: <event, conditions, and open
+question>". Reserve this prefix for a specific gap outside replay coverage."""
+
+REPLAY = """Check each supplied rule independently against this single
+pre-action condition. Bind wildcard arguments to the concrete recorded event
+using the public task context. For a label decision, only the pre-action input
+is supplied. For EACH rule ID, decide whether its "when" condition
+holds: yes, no, or unknown if the available facts do not decide it. Give a short
+reason identifying the relevant facts or the missing information. Do not choose
+a winning rule or suppress a match because another rule seems more specific.
+For a rule with "derive", return its predicted effect only if the rule applies
+and the stated procedure determines the exact effect; otherwise return null.
+For constant rules the recorder already holds the prediction. Do not guess
+feedback from the event, use other rules to fill gaps, or repair a rule.
+For position_diff use 1-based positions and exact from/to values. For set_diff
+list additions and removals. Return an object keyed by every supplied rule ID."""
+
+REFLECT = """Revise the candidate using verification failures and the attached
+original public trajectories and related L1 cards. Read the per-rule assessments,
+their individual predictions, and the recorded effect. Distinguish disagreement
+between applicable rules from a prediction contradicted by the record. Narrow, split, prioritize
+or withdraw rules to address counterexamples. Unknown means the policy made no
+testable prediction. Improve coverage only with evidence. Use information
+available before an action to state its conditions. Keep useful rules and stable
+IDs, cite supporting buckets, and integrate revisions into one coherent policy.
+All records will be verified again. Omitted failure details remain unresolved
+until checked. Preserve justified scopes and pre-action conditions. Array order has no precedence.
+
+Rebuild unresolved after revising the rules. Use the full verification_by_event
+summary, including events with no matching rule or deferred failure details.
+Remove a previous item when the rules cover its recorded scope without conflict
+and there is no specific evidence gap. For each remaining or newly discovered
+gap, identify the exact event, what the rule cannot predict, and the supporting
+bucket or counterexample. For a concrete condition outside replay coverage,
+use "Untested condition: <event, conditions, and open question>". Reconsider
+each such claim against the current evidence. Avoid bare names of outputs, glyphs, and rules.
+A new rule remains a hypothesis until the next replay. Return the same policy schema."""
+
+REFLECT += """\n\nInspect support_regressions first. Each entry identifies an earlier supporting
+rule and records the current policy no longer explains. Compare the previous
+and current rule, its arguments and negations, and those original records.
+Restore or narrow the rule if justified. Preserve improvements on other
+records. A rule replaced by another one that still explains the record is
+not a coverage regression."""
+
+REFLECT += """\n\nUse rule_evidence from the preceding verification. Preserve the exact "when"
+of a supported rule with no counterexample or unresolved competing prediction.
+Never add an AND clause merely to account for unknown records. Address those
+records with a separate evidence-backed branch or leave them unresolved.
+Before narrowing any supported rule, identify a specific failing record for
+that rule and how the change addresses it."""
+
+SCOPE_INSTRUCTIONS = """Use a concrete event for a specific action. For a shared
+transition use "*" in an argument, retain the operation name, and put the
+argument's relevant properties in "when". Reference the actual argument in
+"derive" and compute its effect from the public context and current state.
+For single-label classification use event {"submitted":"*"} and result
+{"choose":"<label>"}: decide solely from the input. Use this decision format
+consistently throughout a classification policy. Cite direct evidence in supporting_buckets; for a choice
+include a correct submission of that label. Put comparison evidence, including
+rejected alternative labels, in contrast_buckets. Failure of one label alone
+cannot establish a different correct label. Explicit overrides may order
+competing choices or overlapping action scopes when supported by evidence."""
+
+SCOPE_INSTRUCTIONS += """\nUse typed field comparisons or collection membership when they express the
+observed condition. For inventory use initial_available_outputs at opening
+or the latest previously_observed_outputs. Use required_output for the task
+target. Missing inventory is unknown. Avoid matching complete sentences from
+starting_stock or task descriptions when an equivalent structured fact exists."""
+
+PROPOSE += "\n\n" + SCOPE_INSTRUCTIONS
+REFLECT += "\n\n" + SCOPE_INSTRUCTIONS
+
+
+def object_schema(properties):
+    return {"type": "object", "properties": properties, "required": list(properties),
+            "additionalProperties": False}
+
+
+def effect_is_testable(effect):
+    known = {"feedback", "position_diff", "set_diff", "read_observation", "state_snapshot", "terminal_feedback"}
+    return bool(effect) and all(v["kind"] in known for v in effect.values())
+
+
+def distinct(values):
+    return list({encode(v): v for v in values}.values())
+
+
+def policy_schema(cards):
+    text = {"type": "string"}
+    events = distinct(card["event"] for card in cards)
+    shapes = distinct(prediction_schema(c["effect"]) for c in cards if effect_is_testable(c["effect"]))
+    results = [object_schema({"derive": text})]
+    if shapes:
+        results.append(object_schema({"fixed": {"anyOf": shapes}}))
+    rule = object_schema({
+        "id": text, "when": text,
+        "event": {"anyOf": [object_schema({k: {"enum": [v]} for k, v in e.items()}) for e in events]},
+        "result": {"anyOf": results}, "overrides": {"type": "array", "items": text},
+        "bucket_ids": {"type": "array", "items": {"type": "string", "enum": [c["bucket_id"] for c in cards]},
+                       "minItems": 1}})
+    return object_schema({"rules": {"type": "array", "items": rule},
+                          "unresolved": {"type": "array", "items": text}})
+
+
+def scoped_policy_schema(cards):
+    schema = policy_schema(cards)
+    variants = []
+    scopes = []
+    for event in distinct(c["event"] for c in cards):
+        if set(event) == {"submitted"}:
+            scopes.append({"submitted": "*"})
+            continue
+        scopes.append(event)
+        if "name" in event or "tool" in event:
+            scopes.append({k: v if k in {"name", "tool"} else "*" for k, v in event.items()})
+    for scope in distinct(scopes):
+        matching = [c for c in cards if matches(scope, c["event"])]
+        props = policy_schema(matching)["properties"]["rules"]["items"]["properties"]
+        props["event"] = object_schema({k: {"enum": [v]} for k, v in scope.items()})
+        props["supporting_buckets"] = props.pop("bucket_ids")
+        props["contrast_buckets"] = {"type": "array", "items": {"type": "string",
+                                    "enum": [c["bucket_id"] for c in cards]}}
+        if scope == {"submitted": "*"}:
+            labels = distinct(c["event"]["submitted"] for c in matching if correct_submission(c))
+            for label in labels:
+                evidence = [c["bucket_id"] for c in matching if
+                            c["event"]["submitted"] == label and correct_submission(c)]
+                variants.append(object_schema({**props,
+                    "result": object_schema({"choose": {"enum": [label]}}),
+                    "supporting_buckets": {"type": "array", "minItems": 1,
+                                           "items": {"type": "string", "enum": evidence}}}))
+            continue
+        variants.append(object_schema(props))
+    if variants:
+        schema["properties"]["rules"]["items"] = {"anyOf": variants}
+    else:
+        schema["properties"]["rules"]["maxItems"] = 0
+    return schema
+
+
+def matches(scope, event):
+    return scope.keys() == event.keys() and all(scope[k] == "*" or scope[k] == v for k, v in event.items())
+
+
+def overlap(left, right):
+    return left.keys() == right.keys() and all(left[k] == right[k] or "*" in (left[k], right[k]) for k in left)
+
+
+def correct_submission(card):
+    field = card["effect"].get("correct", {})
+    return field.get("kind") == "feedback" and field.get("value") is True
+
+
+def supporting(rule):
+    return rule.get("supporting_buckets", rule.get("bucket_ids", []))
+
+
+def override_closure(rules):
+    by_id = {r["id"]: r for r in rules}
+    closure = {}
+
+    def visit(rule_id, path):
+        if rule_id in path:
+            raise ValueError("Cyclic rule priority")
+        if rule_id not in closure:
+            rule = by_id[rule_id]
+            lower = set(rule["overrides"])
+            for other in rule["overrides"]:
+                if other not in by_id or not overlap(rule["event"], by_id[other]["event"]):
+                    raise ValueError(f"Overrides must reference rules for the same event: "
+                                     f"{rule_id} cannot override {other}. Remove this link or cite "
+                                     "a lower-priority rule for exactly the same event.")
+                lower.update(visit(other, path | {rule_id}))
+            closure[rule_id] = lower
+        return closure[rule_id]
+
+    for rule_id in by_id:
+        visit(rule_id, set())
+    return closure
+
+
+def validate_policy(value, cards):
+    ids = set()
+    by_bucket = {c["bucket_id"]: c for c in cards}
+    for rule in value["rules"]:
+        if not rule["id"].strip() or not rule["when"].strip():
+            raise ValueError("Empty rule")
+        if rule["id"] in ids:
+            raise ValueError("Duplicate rule IDs")
+        ids.add(rule["id"])
+        if set(rule["event"]) == {"submitted"} and (
+                rule["event"] != {"submitted": "*"} or set(rule["result"]) != {"choose"}):
+            raise ValueError('Label decisions require event {"submitted":"*"} and result {"choose": label}')
+        for field in ("supporting_buckets", "contrast_buckets", "bucket_ids"):
+            if field in rule:
+                if not isinstance(rule[field], list) or not all(isinstance(i, str) for i in rule[field]):
+                    raise ValueError(f"{field} must be a list of bucket IDs")
+                rule[field] = list(dict.fromkeys(rule[field]))
+        direct = supporting(rule)
+        contrast = set(rule.get("contrast_buckets", []))
+        if not direct or not set(direct) <= by_bucket.keys() or not contrast <= by_bucket.keys() or contrast.intersection(direct):
+            raise ValueError("Invalid supporting buckets")
+        cited = [by_bucket[i] for i in direct if matches(rule["event"], by_bucket[i]["event"])]
+        if not cited or ("supporting_buckets" in rule and len(cited) != len(direct)):
+            eligible = [c["bucket_id"] for c in cards if matches(rule["event"], c["event"])]
+            raise ValueError(f"Rule {rule['id']} must cite evidence for its exact event "
+                             f"{encode(rule['event'])}. Eligible buckets: {eligible}.")
+        result = rule["result"]
+        if rule["event"] == {"submitted": "*"}:
+            if set(result) != {"choose"} or not all(correct_submission(c) and
+                    c["event"]["submitted"] == result["choose"] for c in cited):
+                raise ValueError("Use only correct submissions of the chosen label as supporting buckets; "
+                                 "place comparison evidence in contrast_buckets")
+        elif set(result) == {"fixed"}:
+            shape = prediction_schema(result["fixed"])
+            if not any(matches(rule["event"], c["event"]) and effect_is_testable(c["effect"])
+                       and prediction_schema(c["effect"]) == shape for c in cards):
+                raise ValueError("Invalid fixed effect format for this event")
+            normalized(result["fixed"])
+        elif set(result) != {"derive"} or not result["derive"].strip():
+            raise ValueError("Expected a fixed effect or a state-dependent effect procedure")
+    if any("choose" in r["result"] for r in value["rules"]) and any(
+            "choose" not in r["result"] for r in value["rules"]):
+        raise ValueError("Use a consistent label decision format across this policy")
+    override_closure(value["rules"])
+    return value
+
+
+def scope_candidate_priorities(value):
+    """Keep unverifiable cross-event preferences as unresolved observations."""
+    events = {r["id"]: r["event"] for r in value["rules"]}
+    rules = []
+    unresolved = list(value["unresolved"])
+    for rule in value["rules"]:
+        local = []
+        for other in rule["overrides"]:
+            if other in events and not overlap(events[other], rule["event"]):
+                note = (f"Priority of {rule['id']} over {other} across different recorded "
+                        "events is unverified.")
+                if note not in unresolved:
+                    unresolved.append(note)
+            else:
+                local.append(other)
+        rules.append({**rule, "overrides": local})
+    return {**value, "rules": rules, "unresolved": unresolved}
+
+
+def messages(context, instruction, payload):
+    return [{"role": "system", "content": "Use the public task context to interpret evidence.\n\n" + context},
+            {"role": "user", "content": instruction + "\n\n" + json.dumps(payload, ensure_ascii=False)}]
+
+
+def unique_keys(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"Duplicate response key {key!r}")
+        obj[key] = value
+    return obj
+
+
+class InvalidCandidate(ValueError):
+    """Candidate generation completed but all final validation attempts failed."""
+
+
+def request(factory, folder, prompt, schema, validate, metadata, *, candidate_cards=None):
+    folder.mkdir(parents=True, exist_ok=True)
+    replay = metadata.get("phase") == "verification"
+    response_format = {"type": "json_schema", "json_schema": {"name": "result", "schema": schema}}
+    if replay:
+        response_format = {"type": "json_object"}
+        validator = Draft7Validator(schema)
+        prompt = [*prompt[:-1], {**prompt[-1], "content":
+                  "Return one JSON object conforming to this response schema:\n" + encode(schema) +
+                  "\n\n" + prompt[-1]["content"]}]
+
+    def checked(value):
+        if replay:
+            error = next(validator.iter_errors(value), None)
+            if error is not None:
+                raise ValueError(f"Response schema mismatch at {list(error.absolute_path)}: {error.message}")
+        return validate(value)
+
+    def signature_for(fmt):
+        return hashlib.sha256(json.dumps([prompt, fmt], sort_keys=True).encode()).hexdigest()
+
+    signature = signature_for(schema)
+    saved = folder / "result.json"
+    if saved.exists():
+        cached = json.loads(saved.read_bytes())
+        if cached["input_sha256"] != signature and not (
+                candidate_cards and cached["input_sha256"] == signature_for(policy_schema(candidate_cards))):
+            raise ValueError("Request changed in existing output")
+        return checked(cached["value"])
+    feedback = None
+    for retry in range(3):
+        attempt = folder / f"attempt-{1 + len(list(folder.glob('attempt-*')))}"
+        attempt.mkdir()
+        model = factory(attempt)
+        try:
+            attempt_prompt = prompt
+            if feedback:
+                attempt_prompt = [*prompt[:-1], {**prompt[-1], "content": prompt[-1]["content"] +
+                                  "\n\nCorrect the previous validation error and return the complete JSON object. " + feedback}]
+            generation = model.generate(attempt_prompt, model.settings.extraction_tokens, metadata,
+                                        response_format=response_format)
+            if replay and getattr(generation, "finish", None) == "length":
+                # Some guided decoders continue emitting whitespace until the token limit.
+                # Retry without server-side formatting and validate the same schema locally.
+                response_format = None
+                feedback = ("The previous response reached its output limit. Write compact JSON, "
+                            "keep each reason brief, and close the object immediately.")
+            raw = generation.skill()
+            try:
+                value = checked(json.loads(raw, object_pairs_hook=unique_keys, parse_constant=invalid_constant))
+            except ValueError as exc:
+                if replay or candidate_cards:
+                    feedback = str(exc)
+                    if candidate_cards and retry == 2:
+                        raise InvalidCandidate(feedback) from exc
+                raise
+            dump(saved, {"input_sha256": signature, "value": value})
+            return value
+        except Exception as exc:
+            dump(attempt / "error.json", {"error": repr(exc)})
+            if retry == 2:
+                raise
+
+
+def invalid_constant(token):
+    raise ValueError(f"Invalid JSON number: {token}")
+
+
+def prediction_schema(value, field=""):
+    """Expose representation types, without exposing feedback values or array lengths."""
+    if field == "kind":
+        return {"type": "string", "enum": [value]}
+    if isinstance(value, dict):
+        return object_schema({k: prediction_schema(v, k) for k, v in value.items()})
+    if isinstance(value, list):
+        item = {"type": "string"}
+        if field == "changes":
+            item = object_schema({"position_1based": {"type": "integer", "minimum": 1},
+                                  "from": {"type": "string"}, "to": {"type": "string"}})
+        return {"type": "array", "items": item}
+    if isinstance(value, bool):
+        return {"type": "boolean"}
+    if isinstance(value, (int, float)):
+        return {"type": "number"}
+    if value is None:
+        return {"type": "null"}
+    return {"type": "string"}
+
+
+def normalized(effect):
+    result = json.loads(json.dumps(effect))
+    for field in result.values():
+        if field.get("kind") == "feedback" and type(field.get("value")) is float and field["value"].is_integer():
+            field["value"] = int(field["value"])
+        if field.get("kind") == "set_diff":
+            for key in ("added", "removed"):
+                field[key] = sorted(set(field[key]))
+        if field.get("kind") == "position_diff":
+            field["changes"] = sorted(field["changes"], key=lambda change: change["position_1based"])
+        if field.get("kind") in {"read_observation", "state_snapshot"} and isinstance(field.get("value"), list):
+            field["value"] = sorted(set(field["value"]))
+    return json.dumps(result, sort_keys=True, separators=(",", ":"))
+
+
+def assess_record(record, rules, answers, overrides):
+    """Compare each in-scope rule with the evidence, then count this step once."""
+    if set(answers) != {r["id"] for r in rules}:
+        raise ValueError("Verification must assess every in-scope rule exactly once")
+    expected = normalized(record["effect"]) if effect_is_testable(record["effect"]) else None
+    shadowed = set()
+    for rule_id, answer in answers.items():
+        if answer["applies"] == "yes":
+            shadowed.update(overrides[rule_id])
+
+    assessments, active, uncertain = [], [], []
+    choices = {}
+    for rule in rules:
+        rule_id = rule["id"]
+        answer = answers[rule_id]
+        applies = answer["applies"]
+        if applies not in {"yes", "no", "unknown"} or not answer["reason"].strip():
+            raise ValueError("Expected an applicability judgment with a reason")
+        choice = rule["result"].get("choose")
+        fixed = "fixed" in rule["result"] or choice is not None
+        if fixed and "prediction" in answer:
+            raise ValueError("A replay cannot supply a fixed rule's prediction")
+        if choice is not None:
+            agrees = choice == record["source"]["event"]["submitted"]
+            prediction = {"correct": {"kind": "feedback", "value": agrees}}
+            choices[encode(choice)] = prediction
+        else:
+            prediction = rule["result"]["fixed"] if fixed else answer["prediction"]
+        if not fixed and applies != "yes" and prediction is not None:
+            raise ValueError("A derived prediction requires an applicable rule")
+        key = normalized(prediction) if prediction is not None else None
+        result = "unknown"
+        if applies == "no":
+            result = "not_applicable"
+        elif applies == "yes" and key is not None and expected is not None:
+            result = "support" if key == expected else "counterexample"
+        assessments.append({"rule_id": rule_id, "applies": applies, "reason": answer["reason"],
+                            "prediction": prediction if applies == "yes" else None,
+                            "overridden": rule_id in shadowed, "result": result})
+        if choice is not None:
+            assessments[-1]["proposed_label"] = choice
+            key = encode(choice)
+        if rule_id not in shadowed:
+            if applies == "yes":
+                active.append(key)
+            elif applies == "unknown":
+                uncertain.append(key)
+
+    concrete = set(active) - {None}
+    prediction = None
+    if expected is None:
+        verdict, reason = "unknown", "unreported_effect"
+    elif len(concrete) > 1:
+        verdict, reason = "conflict", "competing_predictions"
+    elif not active or None in active or set(uncertain) - concrete:
+        verdict, reason = "unknown", "undetermined" if active or uncertain else "no_applicable_rule"
+    else:
+        key, = concrete
+        prediction = choices[key] if choices else json.loads(key)
+        if normalized(prediction) == expected:
+            verdict, reason = "support", "matches_record"
+        else:
+            verdict, reason = "conflict", "contradicted_by_record"
+    return {**record, "assessments": assessments, "prediction": prediction, "verdict": verdict, "reason": reason}
+
+
+def verify(context, policy, records, factory, folder, instance, workers):
+    if len({r["record_id"] for r in records}) != len(records):
+        raise ValueError("Verification requires unique record IDs")
+    folder.mkdir(parents=True, exist_ok=True)
+    overrides = override_closure(policy["rules"])
+    shapes = defaultdict(list)
+    for record in records:
+        if effect_is_testable(record["effect"]):
+            key = encode(record["source"]["event"])
+            shape = prediction_schema(record["effect"])
+            if shape not in shapes[key]:
+                shapes[key].append(shape)
+
+    def replay(record):
+        event = record["source"]["event"]
+        key = encode(event)
+        rules = [r for r in policy["rules"] if matches(r["event"], event)]
+        if not rules:
+            return assess_record(record, [], {}, overrides)
+        prompts, specs = {}, {}
+        aliases = {}
+        for index, rule in enumerate(rules, 1):
+            # A candidate ID may itself mention an effect or a training bucket.
+            alias = f"r{index}"
+            aliases[alias] = rule["id"]
+            fields = {"applies": {"type": "string", "enum": ["yes", "no", "unknown"]}, "reason": {"type": "string"}}
+            prompt = {"when": rule["when"]}
+            if "derive" in rule["result"]:
+                prompt["derive"] = rule["result"]["derive"]
+                fields["prediction"] = {"anyOf": [{"type": "null"}, *shapes.get(key, [])]}
+            prompts[alias] = prompt
+            specs[alias] = object_schema(fields)
+        payload = {"condition": record["condition"], "event": event, "rules": prompts}
+        if all("choose" in r["result"] for r in rules):
+            del payload["event"]
+        if any("derive" in prompt for prompt in prompts.values()):
+            payload["effect_formats"] = shapes.get(key, [])
+
+        def validate(value):
+            if value.keys() != aliases.keys():
+                raise ValueError("Verification must assess every in-scope rule exactly once")
+            for answer in value.values():
+                prediction = answer.get("prediction")
+                if prediction is not None and prediction_schema(prediction) not in shapes.get(key, []):
+                    raise ValueError("Prediction does not match an effect format for this event")
+            assess_record(record, rules, {aliases[k]: v for k, v in value.items()}, overrides)
+            return value
+
+        path = folder / hashlib.sha256(record["record_id"].encode()).hexdigest()[:20]
+        answers = request(factory, path, messages(context, REPLAY, payload), object_schema(specs), validate,
+                         {"endpoint": "extraction", "phase": "verification", "instance": instance,
+                          "case": record["source"]["case"], "record_id": record["record_id"]})
+        return assess_record(record, rules, {aliases[k]: v for k, v in answers.items()}, overrides)
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        verdicts = list(pool.map(replay, records))
+    totals = {label: sum(v["verdict"] == label for v in verdicts) for label in ("support", "conflict", "unknown")}
+    return {"counts": totals, "records": verdicts}
+
+
+def prepare(rows, data, instance):
+    tasks = build_tasks(data, instance)
+    if len(rows) != len(tasks) or any(row["bucket"] != task for row, task in zip(rows, tasks)):
+        raise ValueError("L1 cards do not match the supplied buckets")
+    sources = {}
+    for parent in data["instances"][instance]["buckets"]:
+        for leaf in parent["event_buckets"]:
+            for row in leaf["members"]:
+                sources[row["case"], row["action_id"]] = row
+    cards, records = [], []
+    contrasts = defaultdict(list)
+    for row in rows:
+        bucket = row["bucket"]
+        cards.append({"bucket_id": bucket["id"], "n": len(bucket["evidence"]),
+                      "event": bucket["event"], "effect": bucket["effect"], "skill": row["skill"]})
+        event_key = json.dumps(bucket["event"], sort_keys=True)
+        contrasts[event_key].append({"bucket_id": bucket["id"], "effect": bucket["effect"],
+                                     "condition_statistics": support(bucket)})
+        for member in bucket["evidence"]:
+            source = sources[member["case"], member["action_id"]]
+            records.append({"record_id": f"{member['case']}/{member['action_id']}",
+                            "bucket_id": bucket["id"], "condition": member["condition"],
+                            "source": source, "effect": bucket["effect"]})
+    return cards, [{"event": json.loads(key), "buckets": buckets} for key, buckets in contrasts.items()], records
+
+
+def render(policy):
+    lines = ["## Operational Rules", ""]
+    for rule in policy["rules"]:
+        result = rule["result"]
+        priority = f" Takes precedence over {', '.join(rule['overrides'])} when both apply." if rule["overrides"] else ""
+        if "choose" in result:
+            decision = f"submit `{result['choose']}`"
+        else:
+            effect = encode(result["fixed"]) if "fixed" in result else result["derive"]
+            decision = f"expect {effect} for event `{encode(rule['event'])}`"
+        citations = ", ".join(supporting(rule))
+        if rule.get("contrast_buckets"):
+            citations += ". Contrast: " + ", ".join(rule["contrast_buckets"])
+        lines.append(f"- **{rule['id']}** When {rule['when']}, {decision}.{priority} ({citations})")
+    if not policy["rules"]:
+        lines.append("No operational rule is supported.")
+    if policy["unresolved"]:
+        lines.extend(["", "## Unresolved / Low-Evidence Cases", ""])
+        lines.extend("- " + item for item in policy["unresolved"])
+    return "\n".join(lines) + "\n"
+
+
+def verification_by_event(report):
+    summary = {}
+    for record in report["records"]:
+        event = record["source"]["event"]
+        key = encode(event)
+        if key not in summary:
+            summary[key] = {"event": event, "support": 0, "conflict": 0, "unknown": 0,
+                            "buckets": set(), "gaps": {}}
+        row = summary[key]
+        verdict = record["verdict"]
+        row[verdict] += 1
+        row["buckets"].add(record["bucket_id"])
+        if verdict != "support":
+            gap = row["gaps"].setdefault(record["reason"], {"count": 0, "example": record["record_id"],
+                                                            "bucket": record["bucket_id"]})
+            gap["count"] += 1
+    return [{**summary[k], "buckets": sorted(summary[k]["buckets"])} for k in sorted(summary)]
+
+
+def verified_policy(policy, summary):
+    descriptions = {"no_applicable_rule": "no applicable rule", "undetermined": "no definite prediction",
+                    "unreported_effect": "the effect was unreported",
+                    "competing_predictions": "applicable rules gave competing predictions",
+                    "contradicted_by_record": "the prediction disagreed with the recorded effect"}
+    issues = []
+    for row in summary:
+        event = encode(row["event"])
+        if row["gaps"]:
+            details = []
+            for reason, gap in sorted(row["gaps"].items()):
+                details.append(f"{descriptions[reason]} in {gap['count']} "
+                               f"(e.g. {gap['example']}, {gap['bucket']})")
+            issues.append(f"For event `{event}`, " + "; ".join(details) + ".")
+        elif row["support"] == 1:
+            issues.append(f"Event `{event}` has only one supporting record ({', '.join(row['buckets'])}).")
+    # Keep explicitly out-of-sample questions separate from measured replay gaps.
+    issues.extend(item for item in policy["unresolved"]
+                  if item.startswith("Untested condition: ") or
+                  (item.startswith("Priority of ") and item.endswith("across different recorded events is unverified.")))
+    return {**policy, "unresolved": list(dict.fromkeys(issues))}
+
+
+def support_regressions(previous, current):
+    old_rules = {r["id"]: r for r in previous["policy"]["rules"]}
+    new_rules = {r["id"]: r for r in current["policy"]["rules"]}
+    before = {r["record_id"]: r for r in previous["report"]["records"]}
+    losses = {}
+    counts = [defaultdict(int), defaultdict(int)]
+    for record in current["report"]["records"]:
+        earlier = before[record["record_id"]]
+        for tally, row in zip(counts, (earlier, record)):
+            if row["verdict"] != "support":
+                continue
+            for assessment in row["assessments"]:
+                if assessment["result"] != "support" or assessment["overridden"]:
+                    continue
+                rid = assessment["rule_id"]
+                tally[rid] += 1
+                if row is earlier and record["verdict"] != "support":
+                    losses.setdefault(rid, {})[record["record_id"]] = record["verdict"]
+    return [{"rule_id": rid, "previous_rule": old_rules[rid], "current_rule": new_rules.get(rid),
+             "previous_support": counts[0][rid], "current_support": counts[1][rid], "lost_records": lost}
+            for rid, lost in losses.items()]
+
+
+def restore_exact_events(previous, current, cards):
+    """Reuse verified event-local rule sets only when every replay input is identical to its source."""
+    losses = current["regressions"]
+    lost = {key for change in losses for key in change["lost_records"]}
+    by_event = defaultdict(list)
+    old_rows = {r["record_id"]: r for r in previous["report"]["records"]}
+    for row in current["report"]["records"]:
+        by_event[encode(row["source"]["event"])].append(row)
+    restored = set()
+    for event, rows in by_event.items():
+        if not any(r["record_id"] in lost for r in rows):
+            continue
+        # Preserve all newer successes and avoid introducing new conflicts.
+        if any((r["verdict"] == "support" and old_rows[r["record_id"]]["verdict"] != "support")
+               or (r["verdict"] != "conflict" and old_rows[r["record_id"]]["verdict"] == "conflict")
+               for r in rows):
+            continue
+        concrete = rows[0]["source"]["event"]
+        if any(matches(rule["event"], concrete) and rule["event"] != concrete
+               for version in (previous, current) for rule in version["policy"]["rules"]):
+            continue
+        restored.add(event)
+    if not restored or len(restored) == len(by_event):
+        return None
+    rules = [r for r in current["policy"]["rules"] if encode(r["event"]) not in restored]
+    rules.extend(r for r in previous["policy"]["rules"] if encode(r["event"]) in restored)
+    policy = {**current["policy"], "rules": rules}
+    try:
+        validate_policy(policy, cards)
+    except ValueError:
+        return None
+    # Verify ordered rules and effective priorities, including transitive overrides,
+    # against the original judge call for every recorded event before reusing it.
+    new_priorities = override_closure(rules)
+    for event, rows in by_event.items():
+        source = previous if event in restored else current
+        concrete = rows[0]["source"]["event"]
+        scoped = [r for r in rules if matches(r["event"], concrete)]
+        if scoped != [r for r in source["policy"]["rules"] if matches(r["event"], concrete)]:
+            return None
+        priorities = override_closure(source["policy"]["rules"])
+        if any(new_priorities[r["id"]] != priorities[r["id"]] for r in scoped):
+            return None
+    rows = [old_rows[r["record_id"]] if encode(r["source"]["event"]) in restored else r
+            for r in current["report"]["records"]]
+    counts = {label: sum(r["verdict"] == label for r in rows) for label in ("support", "conflict", "unknown")}
+    report = {"records": rows, "counts": counts}
+    return {"policy": verified_policy(policy, verification_by_event(report)), "report": report, **counts,
+            "round": current["round"], "restored_from_round": previous["round"],
+            "restored_events": [json.loads(k) for k in sorted(restored)]}
+
+
+def reflection_payload(inputs, instance, policy, report, cards, model, summary, regressions):
+    lost = {key for change in regressions for key in change["lost_records"]}
+    failures = [r for r in report["records"] if r["verdict"] != "support"]
+    failures.sort(key=lambda r: (r["record_id"] not in lost, r["verdict"] != "conflict"))
+    evidence = {r["id"]: {"support": 0, "failure_ids": []} for r in policy["rules"]}
+    for row in report["records"]:
+        for assessment in row["assessments"]:
+            if assessment["overridden"] or assessment["applies"] != "yes":
+                continue
+            stats = evidence[assessment["rule_id"]]
+            if assessment["result"] == "counterexample" or row["reason"] == "competing_predictions":
+                stats["failure_ids"].append(row["record_id"])
+            elif assessment["result"] == "support":
+                stats["support"] += 1
+    payload = {"candidate": policy, "verification_counts": report["counts"], "verification_by_event": summary,
+               "rule_evidence": evidence,
+               "support_regressions": regressions,
+               "failures": [], "trajectories": {}, "related_l1_cards": [],
+               "deferred_record_ids": [r["record_id"] for r in failures]}
+    card_map = {c["bucket_id"]: c for c in cards}
+    for failure in failures:
+        trial = json.loads(json.dumps(payload))
+        case = failure["source"]["case"]
+        trial["failures"].append(failure)
+        trial["trajectories"][case] = inputs.induction_messages(instance, case)[-1]["content"]
+        related = {c["bucket_id"]: c for c in trial["related_l1_cards"]}
+        related[failure["bucket_id"]] = card_map[failure["bucket_id"]]
+        checked = {a["rule_id"] for a in failure["assessments"]}
+        cited = {bucket_id for rule in policy["rules"] if rule["id"] in checked
+                 for bucket_id in [*supporting(rule), *rule.get("contrast_buckets", [])]}
+        for card in cards:
+            if card["event"] == failure["source"]["event"] or card["bucket_id"] in cited:
+                related[card["bucket_id"]] = card
+        trial["related_l1_cards"] = list(related.values())
+        trial["deferred_record_ids"].remove(failure["record_id"])
+        if model.counter(messages(inputs.pyramid_context, REFLECT, trial)) + 4096 <= model.settings.context_window:
+            payload = trial
+    if failures and not payload["failures"]:
+        raise ValueError("A complete counterexample and its original trajectory exceed the context window")
+    return payload
+
+
+def refine(inputs, instance, rows, data, folder, factory, workers, max_reflections=3):
+    if not 0 <= max_reflections <= 3:
+        raise ValueError("At most three reflection rounds are supported")
+    cards, contrasts, records = prepare(rows, data, instance)
+    folder.mkdir(parents=True, exist_ok=True)
+    protocol = "parameterized_rule_replay_v6_json_object"
+    signature = hashlib.sha256(json.dumps([protocol, cards, contrasts, records, inputs.pyramid_context, max_reflections],
+                                        sort_keys=True).encode()).hexdigest()
+    manifest = folder / "refinement.json"
+    if manifest.exists() and json.loads(manifest.read_bytes())["input_sha256"] != signature:
+        raise ValueError("Use a fresh output directory for changed refinement inputs")
+    if (folder / "SKILL.md").exists() and not manifest.exists():
+        raise ValueError("Use a fresh output directory for the refinement workflow")
+    dump(manifest, {"input_sha256": signature, "verification_protocol": protocol, "max_reflections": max_reflections,
+                    "record_count": len(records), "selection": ["support descending", "conflict ascending", "round ascending"]})
+    schema = scoped_policy_schema(cards)
+    validate = lambda value: validate_policy(scope_candidate_priorities(value), cards)
+    prompt = messages(inputs.pyramid_context, PROPOSE, {"l1_cards": cards, "cross_bucket_contrast": contrasts})
+    candidates = []
+    stopped = {}
+    for round_id in range(max_reflections + 1):
+        current = folder / f"round-{round_id}"
+        try:
+            policy = request(factory, current / "candidate", prompt, schema, validate,
+                             {"endpoint": "extraction", "phase": "propose" if round_id == 0 else "reflection",
+                              "instance": instance, "round": round_id}, candidate_cards=cards)
+        except InvalidCandidate as exc:
+            if not candidates:
+                raise
+            stopped = {"rejected_round": round_id, "stop_reason": str(exc)}
+            print(instance, "rejected round", round_id, str(exc), flush=True)
+            break
+        dump(current / "candidate.json", policy)
+        report = verify(inputs.pyramid_context, policy, records, factory, current / "replay", instance, workers)
+        dump(current / "verification.json", report)
+        summary = verification_by_event(report)
+        checked_policy = verified_policy(policy, summary)
+        candidate = {"round": round_id, **report["counts"], "policy": checked_policy, "report": report}
+        regressions = support_regressions(candidates[-1], candidate) if candidates else []
+        candidate["regressions"] = regressions
+        dump(current / "support-regressions.json", regressions)
+        candidates.append(candidate)
+        print(instance, "round", round_id, report["counts"], flush=True)
+        if report["counts"]["support"] == len(records) or round_id == max_reflections:
+            break
+        payload = reflection_payload(inputs, instance, checked_policy, report, cards, factory(current / "count"),
+                                     summary, regressions)
+        prompt = messages(inputs.pyramid_context, REFLECT, payload)
+    alternatives = []
+    for previous, candidate in zip(candidates, candidates[1:]):
+        if candidate["regressions"]:
+            repaired = restore_exact_events(previous, candidate, cards)
+            if repaired:
+                repaired["regressions"] = support_regressions(previous, repaired)
+                alternatives.append(repaired)
+    options = candidates + alternatives
+    best = max(options, key=lambda c: (c["support"], -c["conflict"], -c["round"]))
+    if "restored_events" in best:
+        dump(folder / "selected-verification.json", best["report"])
+        dump(folder / "selected-policy.json", best["policy"])
+    dump(folder / "selection.json", {**stopped, "selected_round": best["round"], "records": len(records),
+         "restored_events": best.get("restored_events", []), "restored_from_round": best.get("restored_from_round"),
+         "remaining_regressions": best["regressions"],
+         "candidates": [{k: v for k, v in c.items() if k not in {"policy", "report", "regressions"}} for c in options]})
+    target = folder / "SKILL.md"
+    temporary = target.with_suffix(".tmp")
+    temporary.write_text(render(best["policy"]), encoding="utf-8")
+    temporary.replace(target)
