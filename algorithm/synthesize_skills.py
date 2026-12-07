@@ -51,8 +51,10 @@ only information available before its decision.
 
 MODEL = "Qwen3-8B"
 CONTEXT = 32768
-FAMILIES = {"MX01": "boolean", "GB01": "multi_select",
-            "P01": "state_prediction", "W01": "dependency"}
+FAMILIES = {f"{prefix}{number:02d}": family
+            for prefix, family in (("MX", "boolean"), ("GB", "multi_select"),
+                                   ("P", "state_prediction"), ("W", "dependency"))
+            for number in range(1, 13)}
 
 
 def model_factory(gpu, port):
@@ -100,23 +102,14 @@ def model_factory(gpu, port):
 
     class AuthorModel(RecordedModel):
         def __init__(self, output):
-            super().__init__(output, Settings(model=MODEL, timeout=14400), self.input_tokens, self.send, actual=True,
+            super().__init__(output, Settings(model=MODEL, timeout=14400, enable_thinking=True),
+                             self.input_tokens, transport, actual=True,
                              endpoints={"extraction": {"base_url": base + "/v1", "gpu_index": gpu, "gpu_uuid": uuid}})
 
         def input_tokens(self, messages):
             return count(json.dumps(messages, ensure_ascii=False), self.settings.enable_thinking)
 
-        def send(self, payload, metadata):
-            if metadata.get("phase") == "verification":
-                payload = {**payload, "repetition_penalty": 1.05}
-                dump(self.root / self.calls[-1]["folder"] / "request.json", payload)
-            return transport(payload, metadata)
-
         def generate(self, messages, budget, metadata, **kwargs):
-            replay = metadata.get("phase") == "verification"
-            self.settings.enable_thinking = not replay
-            if replay:
-                budget = min(budget, 4096)
             remaining = self.settings.context_window - self.input_tokens(messages)
             if remaining < 1:
                 raise ContextLimit("Full prompt exceeds the server context window")

@@ -1,6 +1,7 @@
 """Refine an L2 policy against recorded training steps, retaining the best candidate."""
 import hashlib
 import json
+from jsonschema import Draft7Validator
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
@@ -291,6 +292,22 @@ class InvalidCandidate(ValueError):
 
 def request(factory, folder, prompt, schema, validate, metadata, *, candidate_cards=None):
     folder.mkdir(parents=True, exist_ok=True)
+    replay = metadata.get("phase") == "verification"
+    response_format = {"type": "json_schema", "json_schema": {"name": "result", "schema": schema}}
+    if replay:
+        response_format = {"type": "json_object"}
+        validator = Draft7Validator(schema)
+        prompt = [*prompt[:-1], {**prompt[-1], "content":
+                  "Return one JSON object conforming to this response schema:\n" + encode(schema) +
+                  "\n\n" + prompt[-1]["content"]}]
+
+    def checked(value):
+        if replay:
+            error = next(validator.iter_errors(value), None)
+            if error is not None:
+                raise ValueError(f"Response schema mismatch at {list(error.absolute_path)}: {error.message}")
+        return validate(value)
+
     def signature_for(fmt):
         return hashlib.sha256(json.dumps([prompt, fmt], sort_keys=True).encode()).hexdigest()
 
@@ -301,7 +318,7 @@ def request(factory, folder, prompt, schema, validate, metadata, *, candidate_ca
         if cached["input_sha256"] != signature and not (
                 candidate_cards and cached["input_sha256"] == signature_for(policy_schema(candidate_cards))):
             raise ValueError("Request changed in existing output")
-        return validate(cached["value"])
+        return checked(cached["value"])
     feedback = None
     for retry in range(3):
         attempt = folder / f"attempt-{1 + len(list(folder.glob('attempt-*')))}"
@@ -311,15 +328,22 @@ def request(factory, folder, prompt, schema, validate, metadata, *, candidate_ca
             attempt_prompt = prompt
             if feedback:
                 attempt_prompt = [*prompt[:-1], {**prompt[-1], "content": prompt[-1]["content"] +
-                                  "\n\nCorrect the previous validation error and return the complete policy. " + feedback}]
-            raw = model.generate(attempt_prompt, model.settings.extraction_tokens, metadata,
-                response_format={"type": "json_schema", "json_schema": {"name": "result", "schema": schema}}).skill()
+                                  "\n\nCorrect the previous validation error and return the complete JSON object. " + feedback}]
+            generation = model.generate(attempt_prompt, model.settings.extraction_tokens, metadata,
+                                        response_format=response_format)
+            if replay and getattr(generation, "finish", None) == "length":
+                # Some guided decoders continue emitting whitespace until the token limit.
+                # Retry without server-side formatting and validate the same schema locally.
+                response_format = None
+                feedback = ("The previous response reached its output limit. Write compact JSON, "
+                            "keep each reason brief, and close the object immediately.")
+            raw = generation.skill()
             try:
-                value = validate(json.loads(raw, object_pairs_hook=unique_keys))
+                value = checked(json.loads(raw, object_pairs_hook=unique_keys, parse_constant=invalid_constant))
             except ValueError as exc:
-                if candidate_cards:
+                if replay or candidate_cards:
                     feedback = str(exc)
-                    if retry == 2:
+                    if candidate_cards and retry == 2:
                         raise InvalidCandidate(feedback) from exc
                 raise
             dump(saved, {"input_sha256": signature, "value": value})
@@ -328,6 +352,10 @@ def request(factory, folder, prompt, schema, validate, metadata, *, candidate_ca
             dump(attempt / "error.json", {"error": repr(exc)})
             if retry == 2:
                 raise
+
+
+def invalid_constant(token):
+    raise ValueError(f"Invalid JSON number: {token}")
 
 
 def prediction_schema(value, field=""):
@@ -704,7 +732,7 @@ def refine(inputs, instance, rows, data, folder, factory, workers, max_reflectio
         raise ValueError("At most three reflection rounds are supported")
     cards, contrasts, records = prepare(rows, data, instance)
     folder.mkdir(parents=True, exist_ok=True)
-    protocol = "parameterized_rule_replay_v5"
+    protocol = "parameterized_rule_replay_v6_json_object"
     signature = hashlib.sha256(json.dumps([protocol, cards, contrasts, records, inputs.pyramid_context, max_reflections],
                                         sort_keys=True).encode()).hexdigest()
     manifest = folder / "refinement.json"

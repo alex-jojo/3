@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from .bucket_skills import build_tasks
 from .effect_buckets import group
 from .l2_refinement import assess_record, override_closure, prediction_schema, refine, render, unique_keys, validate_policy, verify
-from .l2_refinement import restore_exact_events, scoped_policy_schema, support_regressions
+from .l2_refinement import request, restore_exact_events, scoped_policy_schema, support_regressions
 
 
 def reward(value):
@@ -25,6 +25,55 @@ def answer(applies):
 
 
 class RefinementTests(unittest.TestCase):
+    def test_truncated_replay_retries_without_guidance_and_revalidates(self):
+        attempts = []
+        def truncated():
+            raise ValueError("incomplete generation")
+
+        replies = iter([SimpleNamespace(finish="length", skill=truncated),
+                        SimpleNamespace(finish="stop", skill=lambda: '{"x":false}'),
+                        SimpleNamespace(finish="stop", skill=lambda: '{"x":true}')])
+
+        class Judge:
+            settings = SimpleNamespace(extraction_tokens=16384)
+
+            def generate(self, prompt, budget, metadata, **options):
+                attempts.append((options["response_format"], prompt[-1]["content"]))
+                return next(replies)
+
+        schema = {"type": "object", "properties": {"x": {"const": True}}, "required": ["x"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            result = request(lambda path: Judge(), Path(tmp), [{"role": "user", "content": "Replay."}],
+                             schema, lambda value: value, {"phase": "verification"})
+        self.assertEqual(result, {"x": True})
+        self.assertEqual([mode for mode, _ in attempts], [{"type": "json_object"}, None, None])
+        self.assertIn("output limit", attempts[1][1])
+        self.assertIn("schema mismatch", attempts[2][1])
+
+    def test_replay_checks_schema_and_retries_with_error(self):
+        schema = {"type": "object", "properties": {"prediction": {"anyOf": [
+            {"type": "null"}, {"type": "array", "items": {"type": "integer", "minimum": 1}}]}},
+            "required": ["prediction"], "additionalProperties": False}
+        prompts = []
+        responses = iter(['{"prediction":[0]}', '{"prediction":null,"extra":1}', '{"prediction":[1]}'])
+        class Judge:
+            settings = SimpleNamespace(extraction_tokens=16384)
+            def __init__(self, path):
+                pass
+            def generate(self, prompt, budget, metadata, **options):
+                self_outer.assertEqual(options["response_format"], {"type": "json_object"})
+                self_outer.assertEqual(budget, 16384)
+                prompts.append(prompt[-1]["content"])
+                return SimpleNamespace(skill=lambda: next(responses))
+        self_outer = self
+        with tempfile.TemporaryDirectory() as tmp:
+            value = request(Judge, Path(tmp), [{"role":"user", "content":"Check the record."}],
+                            schema, lambda x: x, {"phase":"verification"})
+        self.assertEqual(value, {"prediction":[1]})
+        self.assertIn('"minimum":1', prompts[0])
+        self.assertIn("schema mismatch", prompts[1])
+        self.assertIn("extra", prompts[2])
+
     def test_label_candidate_grammar_and_citation_normalization(self):
         cards = [{"bucket_id": key, "event": {"submitted": key}, "effect":
                   {"correct": {"kind": "feedback", "value": yes}}} for key, yes in [("P0", True), ("P2", False)]]
