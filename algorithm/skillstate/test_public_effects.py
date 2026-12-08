@@ -53,6 +53,38 @@ class PublicEffectsTests(unittest.TestCase):
         self.assertEqual(result["verdict"], "support")
         self.assertEqual(result["channels"], {"state": "unknown", "observations": "unknown", "feedback": "support"})
 
+    def test_gift_box_seal_success_failure_and_missing_feedback(self):
+        for field, nested in (("task_success", True), ("terminal.task_success", False)):
+            with self.subTest(field=field):
+                rows = []
+                for case, success in (("won", True), ("lost", False), ("unreported", None)):
+                    events = {"step/1": {"action": {"tool": "pack"}, "reward": 0},
+                              "step/2": {"action": {"tool": "seal"}, "reward": 0}}
+                    if success is not None:
+                        events.update({"outcome": {"task_success": success}} if nested else {"task_success": success})
+                    rows.extend(extract_steps("multi_select", "GB09", case, events))
+
+                data = group(rows)
+                tasks = build_tasks(data, "GB09")
+                pack, = [task for task in tasks if task["event"]["tool"] == "pack"]
+                self.assertEqual(len(pack["evidence"]), 3)
+                self.assertEqual(pack["effect"]["feedback"]["value"], {"reward": 0})
+                seals = [task for task in tasks if task["event"]["tool"] == "seal"]
+                self.assertEqual(len(seals), 3)
+                expected = {"won": {"reward": 0, field: True}, "lost": {"reward": 0, field: False},
+                            "unreported": {"reward": 0}}
+                for task in seals:
+                    member, = task["evidence"]
+                    self.assertEqual(task["effect"]["feedback"]["value"], expected[member["case"]])
+
+                _, _, records = prepare([{"bucket": t, "skill": "Seal evidence."} for t in tasks], data, "GB09")
+                failed, = [r for r in records if r["source"]["case"] == "lost" and r["task_event"]["tool"] == "seal"]
+                for case, verdict in (("won", "conflict"), ("lost", "support"), ("unreported", "unknown")):
+                    prediction = {"feedback": {"kind": "feedback", "value": expected[case]}}
+                    rule = {"id": "r", "result": {"fixed": prediction}}
+                    answer = {"r": {"applies": "yes", "reason": "Seal action."}}
+                    self.assertEqual(assess_record(failed, [rule], answer, {"r": set()})["verdict"], verdict)
+
     def test_read_then_change_and_terminal_timing(self):
         def receipt(items):
             return {"observation": {"available_outputs": items}}

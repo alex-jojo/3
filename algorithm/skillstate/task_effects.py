@@ -110,10 +110,10 @@ def bucket_signature(row):
         op = {k: v for k, v in event.items() if k != "arguments"}
         if args:
             op["arguments"] = args
-        outcome = select(feedback, "reward")
-        if prefix != "GB":
-            outcome.update(select(feedback, "terminal.task_success"))
-            outcome.update(select(feedback.get("terminal.outcome", {}), "task_success"))
+        outcome = select(feedback, "reward", "terminal.task_success")
+        terminal = feedback.get("terminal.outcome")
+        if isinstance(terminal, dict):
+            outcome.update(select(terminal, "task_success"))
         reads = select(row["observations"], "observation.finding") if prefix == "PR" else {}
         return op, channels(feedback=outcome, observations=reads)
     raise ValueError(f"No task-effect profile for family {family!r}")
