@@ -2,7 +2,7 @@
 from jsonschema import Draft7Validator
 
 from .state_diff import canonical
-from .task_effects import TRANSFORMS, state_path
+from .task_effects import SEMANTIC_SCHEMA, TRANSFORMS, state_path
 
 CHANNELS = ("state", "observations", "feedback")
 
@@ -28,6 +28,8 @@ def effect_schema(state_kind=None):
         props = {"path": path, "op": {"enum": [op]}, **{k: {} for k in keys}}
         items.append({"type": "object", "properties": props, "required": list(props),
                       "additionalProperties": False})
+    items.append({"type": "object", "required": ["path", "op", "value"], "additionalProperties": False,
+                  "properties": {"path": path, "op": {"enum": ["delta"]}, "value": {"type": "number"}}})
     state = {"type": "object", "required": ["kind", "changes"], "additionalProperties": False,
              "properties": {"kind": {"enum": ["state_diff"]}, "changes": {"type": "array", "items": {"anyOf": items}},
                             "compared": {"type": "boolean"}, "missing": {"type": "array", "items": {
@@ -63,7 +65,7 @@ def channel_values(effect, observed, source, scope=None):
     state = observed.get("state", {})
     if state.get("kind") in TRANSFORMS and "state" in effect:
         values["state"] = effect["state"]
-    elif state.get("compared") and "state" in effect and effect["state"].get("compared", True):
+    elif state.get("compared") and effect.get("state", {}).get("kind") == "state_diff" and effect["state"].get("compared", True):
         unknown = [e["path"] for e in state["missing"]]
         observed_paths = [e["path"] for e in source["state_diff"] if not e["op"].startswith("missing_")]
         def visible(path):
@@ -88,6 +90,8 @@ def assess(record, rules, answers, overrides):
     observed = record["effect"]
     source = record["source"]
     scope = state_path(source) if "task_event" in record else None
+    if record.get("bucket_schema") == SEMANTIC_SCHEMA and source["family"] == "dependency":
+        scope = None
     truth = channel_values(observed, observed, source, scope)
     shadowed = set().union(*(overrides[r] for r, a in answers.items() if a["applies"] == "yes"))
     active = {k: [] for k in truth}

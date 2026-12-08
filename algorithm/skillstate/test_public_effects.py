@@ -97,6 +97,42 @@ class PublicEffectsTests(unittest.TestCase):
         self.assertEqual(rows[1]["state_diff"], [{"path": "/available_outputs", "op": "removed", "before": "A"}])
         self.assertEqual(rows[1]["feedback"]["terminal.terminal"], {"task_success": True})
 
+    def test_relative_state_groups_and_scores_each_member(self):
+        rows = []
+        for case, box, budget in (("one", [], 8), ("two", ["b"], 4)):
+            rows.extend(extract_steps("multi_select", "GB09", case, {
+                "initial": {"box": box, "calls_left": budget},
+                "step/1": {"action": {"tool": "pack", "arguments": {"item": "a"}},
+                           "observation": {"box": box + ["a"], "calls_left": budget - 1, "reward": 1}}}))
+        data = group(rows)
+        task, = build_tasks(data, "GB09")
+        _, _, records = prepare([{"bucket": task, "skill": "Pack the item."}], data, "GB09")
+        effect = task["effect"]
+        self.assertEqual(effect["state"]["changes"], [{"path": "/box", "op": "added", "after": "a"},
+                                                      {"path": "/calls_left", "op": "delta", "value": -1}])
+        wrong = {**effect, "state": {**effect["state"], "changes": effect["state"]["changes"][1:]}}
+        for row in records:
+            for prediction, verdict in ((effect, "support"), (wrong, "conflict"),
+                                        ({"feedback": effect["feedback"]}, "unknown")):
+                rule = {"id": "r", "result": {"fixed": prediction}}
+                answer = {"r": {"applies": "yes", "reason": "Pack action."}}
+                self.assertEqual(assess_record(row, [rule], answer, {"r": set()})["verdict"], verdict)
+
+    def test_dependency_replay_checks_voided_candidate_on_submission(self):
+        rows = project("dependency", "CU01", {"initial": {"candidate_voided": False},
+            "step/1": {"action": {"name": "finish_work_order"},
+                       "observation": {"observation": {"candidate_voided": True}}},
+            "outcome": {"task_success": False}})
+        data = group(rows)
+        task, = build_tasks(data, "CU01")
+        _, _, records = prepare([{"bucket": task, "skill": "The candidate was voided."}], data, "CU01")
+        effect = task["effect"]
+        self.assertEqual(effect["state"]["changes"], [
+            {"path": "/candidate_voided", "op": "changed", "before": False, "after": True}])
+        rule = {"id": "r", "result": {"fixed": {**effect, "state": {**effect["state"], "changes": []}}}}
+        answer = {"r": {"applies": "yes", "reason": "Submission."}}
+        self.assertEqual(assess_record(records[0], [rule], answer, {"r": set()})["channels"]["state"], "conflict")
+
     def test_bucket_key_excludes_unchanged_values_and_preserves_members(self):
         rows = []
         for i, before in enumerate(("00", "01")):

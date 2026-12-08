@@ -1,9 +1,13 @@
 """Task-level action and effect used for induction. Members retain the complete public row."""
 from .state_diff import canonical, evidence_effect
 
-SEMANTIC_SCHEMA = "task_effect_event_v4"
+LEGACY_SEMANTIC_SCHEMA = "task_effect_event_v4"
+SEMANTIC_SCHEMA = "task_effect_event_v5"
+SEMANTIC_SCHEMAS = {LEGACY_SEMANTIC_SCHEMA, SEMANTIC_SCHEMA}
+DELTA_INSTRUCTION = (" A delta records a numeric change as after minus before. State changes cover only "
+                     "comparable paths. A missing side in a member's receipt leaves that path unknown.")
 TRANSFORMS = {"level_delta", "permutation"}
-PUBLIC_SCHEMAS = {"effect_event_v3", SEMANTIC_SCHEMA}
+PUBLIC_SCHEMAS = {"effect_event_v3", *SEMANTIC_SCHEMAS}
 
 
 def channels(*, feedback=None, observations=None):
@@ -86,7 +90,7 @@ def task_arguments(row, prefix, args):
     return args
 
 
-def bucket_signature(row):
+def legacy_signature(row):
     """Return the semantic event and effect, with no mutation of the source record."""
     family, prefix = row["family"], row["instance"][:-2]
     event, feedback = row["event"], row["feedback"]
@@ -117,3 +121,26 @@ def bucket_signature(row):
         reads = select(row["observations"], "observation.finding") if prefix == "PR" else {}
         return op, channels(feedback=outcome, observations=reads)
     raise ValueError(f"No task-effect profile for family {family!r}")
+
+
+def bucket_signature(row, schema=SEMANTIC_SCHEMA):
+    event, effect = legacy_signature(row)
+    if schema == LEGACY_SEMANTIC_SCHEMA or row["family"] not in {"multi_select", "dependency"}:
+        return event, effect
+
+    # Missing sides describe receipt coverage, not a transition. Each member
+    # retains its missing paths for replay. Read-only stock is an observation.
+    entries = []
+    for entry in row["state_diff"]:
+        if entry["op"].startswith("missing_"):
+            continue
+        if entry["op"] == "changed":
+            before, after = entry["before"], entry["after"]
+            if type(before) in (int, float) and type(after) in (int, float):
+                entry = {"path": entry["path"], "op": "delta", "value": after - before}
+        entries.append(entry)
+    effect.pop("state", None)
+    if entries:
+        effect["state"] = {"kind": "state_diff", "compared": True, "missing": [],
+                           "changes": [e for e in entries if e["op"] != "unchanged"]}
+    return event, effect

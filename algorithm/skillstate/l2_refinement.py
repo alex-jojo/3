@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from .bucket_skills import build_tasks, dump
 from . import channel_replay
-from .task_effects import PUBLIC_SCHEMAS, SEMANTIC_SCHEMA
+from .task_effects import DELTA_INSTRUCTION, PUBLIC_SCHEMAS, SEMANTIC_SCHEMA, SEMANTIC_SCHEMAS
 from .l1_support import encode, support
 
 PROPOSE = """Propose one coherent operational skill for this environment from the L1
@@ -535,6 +535,8 @@ def verify(context, policy, records, factory, folder, instance, workers):
         if "task_event" in record:
             instruction += ("\nPredict the task effect. A level_delta gives the signed change at each tank. "
                             "A permutation gives the zero-based input slot for each output slot.")
+        if record.get("bucket_schema") == SEMANTIC_SCHEMA:
+            instruction += DELTA_INSTRUCTION
         answers = request(factory, path, messages(context, instruction, payload), object_schema(specs), validate,
                          {"endpoint": "extraction", "phase": "verification", "instance": instance,
                           "case": record["source"]["case"], "record_id": record["record_id"]})
@@ -577,8 +579,10 @@ def prepare(rows, data, instance):
             records.append({"record_id": f"{member['case']}/{member['action_id']}",
                             "bucket_id": bucket["id"], "condition": member["condition"],
                             "source": source, "effect": bucket["effect"]})
-            if data.get("schema") == SEMANTIC_SCHEMA:
+            if data.get("schema") in SEMANTIC_SCHEMAS:
                 records[-1]["task_event"] = bucket["event"]
+            if data.get("schema") == SEMANTIC_SCHEMA:
+                records[-1]["bucket_schema"] = data["schema"]
     return cards, [{"event": json.loads(key), "buckets": buckets} for key, buckets in contrasts.items()], records
 
 
@@ -784,10 +788,12 @@ def refine(inputs, instance, rows, data, folder, factory, workers, max_reflectio
     if data.get("schema") in PUBLIC_SCHEMAS:
         instructions = ("\nUse opening facts and the recorded pre-action state. State paths use zero-based JSON "
                         "Pointers. Predict supported channels independently. Missing fields are unknown.")
-        if data.get("schema") == SEMANTIC_SCHEMA:
+        if data.get("schema") in SEMANTIC_SCHEMAS:
             instructions += (" Predict the task-level event and effect shared by the bucket. Raw evidence can differ "
                              "across members. A level_delta lists signed changes in tank order. A permutation lists "
                              "the zero-based input slot for each output slot.")
+        if data.get("schema") == SEMANTIC_SCHEMA:
+            instructions += DELTA_INSTRUCTION
         proposal = proposal.replace(LEGACY_INVENTORY, instructions)
         reflection = reflection.replace(LEGACY_INVENTORY, instructions)
     prompt = messages(inputs.pyramid_context, proposal, {"l1_cards": cards, "cross_bucket_contrast": contrasts})
