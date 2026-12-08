@@ -1,5 +1,7 @@
 # SkillState effect and event pipeline
 
+See [Python replay](python_replay/) for the versioned pipeline that uses structured model predictions and Python verdicts.
+
 The input is the public training trajectory rendered by the benchmark's `FamilyInputs`. Projection, state comparison, grouping and the coverage audit use Python. L1 uses an author model to select supported conditions. L2 proposes rules and judges applicability, then Python compares predictions with the observed channels.
 
 ## Prepare public training evidence
