@@ -80,8 +80,9 @@ def checked_record(bucket, raw):
     n = stats["members"]
     common = {v["id"]: f"{f['field']} = {encode(v['value'])}" for f in stats["fields"]
               for v in f["values"] if v["count"] == n}
-    if any(not isinstance(i, str) or i not in common for i in ids) or len(set(ids)) != len(ids):
-        raise ValueError("Selected conditions must be distinct recorded facts with full bucket support")
+    if any(not isinstance(i, str) or i not in common for i in ids):
+        raise ValueError("Selected conditions must be recorded facts with full bucket support")
+    ids = list(dict.fromkeys(ids))
     conditions = ", ".join(common[i] for i in ids)
     scope = f"The selected pre-action facts held in {n}/{n} records: {conditions}." if ids else (
         "No informative shared pre-action fact was selected.")
