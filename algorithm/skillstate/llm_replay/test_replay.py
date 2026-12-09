@@ -76,7 +76,8 @@ class ReplayTests(unittest.TestCase):
         source = {"instance": "GB01", "case": "H1", "action_id": "step/1", "condition": {"gift_wrap": True},
                   "event": {"tool": "pack"}, "outcome": {"reward": 1}, "refs": {}, "missing_outcome_fields": []}
         data = group([source, {**source, "action_id": "step/2", "event": {"tool": "seal"}}])
-        rows = [{"bucket": bucket, "skill": "The action earned one point.", "condition_ids": []}
+        rows = [{"bucket": bucket,
+                 "skill": f"The {bucket['event']['tool']} action earned one point.", "condition_ids": []}
                 for bucket in build_tasks(data, "GB01")]
         calls = []
         policy = {"rules": [rule("R1"), {**rule("R2", "seal"), "supporting_buckets": ["GB01-002"]}],
@@ -84,6 +85,10 @@ class ReplayTests(unittest.TestCase):
 
         def reply(payload, metadata):
             calls.append(metadata["phase"])
+            if metadata["phase"] in {"propose", "reflection"}:
+                cards = payload["buckets"] if metadata["phase"] == "propose" else payload["l1_cards"]
+                self.assertEqual({c["bucket_id"]: c["skill"] for c in cards},
+                                 {r["bucket"]["id"]: r["skill"] for r in rows})
             if metadata["phase"] == "propose":
                 return policy
             if metadata["phase"] == "reflection":

@@ -4,6 +4,10 @@ See [Python replay](python_replay/) for the versioned pipeline that uses structu
 
 The input is the public training trajectory rendered by the benchmark's `FamilyInputs`. Projection, state comparison, grouping and the coverage audit use Python. L1 uses an author model to select supported conditions. L2 proposes rules and judges applicability, then Python compares predictions with the observed channels.
 
+Every L2 proposal and reflection receives the full L1 skill text for each bucket
+in the instance. Proposals pair each skill with its recorded event, effect and
+pre-action state counts.
+
 ## Prepare public training evidence
 
 Run from the algorithm checkout, with [alex-jojo/bench](https://github.com/alex-jojo/bench) installed in the same Python environment. The benchmark catalog contains 16 environments with 12 instances each. Keep the family in every instance identifier, since the ledger and railway both use R01 through R12.

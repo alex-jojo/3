@@ -205,7 +205,9 @@ class RefinementTests(unittest.TestCase):
                         self_outer.assertNotIn("stale item", payload["candidate"]["unresolved"])
                         self_outer.assertIn("assessments", payload["failures"][0])
                         self_outer.assertTrue(payload["trajectories"])
-                        self_outer.assertTrue(payload["related_l1_cards"])
+                    cards = payload["l1_cards"] if metadata["phase"] == "reflection" else payload["buckets"]
+                    self_outer.assertEqual({c["bucket_id"]: c["skill"] for c in cards},
+                                           {r["bucket"]["id"]: r["skill"] for r in rows})
                     rule = {**pack_rule("rule", 1), "when": str(metadata["round"]),
                             "result": {"derive": "Return the reward specified by the current boundary."},
                             "bucket_ids": [rows[0]["bucket"]["id"]]}

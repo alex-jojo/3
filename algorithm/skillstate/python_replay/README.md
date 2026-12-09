@@ -23,7 +23,8 @@ from the `algorithm` package.
    verdict per action. Public-action records compare the observed state,
    observation and feedback channels. Legacy `effect_event_v2` buckets compare
    normalized effects. Uncovered records are counted as unknown.
-5. Reflect on the replay report and recheck each revised candidate. Select the
+5. Reflect on the replay report with the full set of L1 cards available in every
+   round. Recheck each revised candidate. Select the
    candidate with the most supported records, then the fewest conflicts, then
    the earliest round. Render the selected policy to `SKILL.md`.
 

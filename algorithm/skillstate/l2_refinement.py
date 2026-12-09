@@ -44,7 +44,7 @@ For position_diff use 1-based positions and exact from/to values. For set_diff
 list additions and removals. Return an object keyed by every supplied rule ID."""
 
 REFLECT = """Revise the candidate using verification failures and the attached
-original public trajectories and related L1 cards. Read the per-rule assessments,
+original public trajectories and all L1 cards. Read the per-rule assessments,
 their individual predictions, and the recorded effect. Distinguish disagreement
 between applicable rules from a prediction contradicted by the record. Narrow, split, prioritize
 or withdraw rules to address counterexamples. Unknown means the policy made no
@@ -558,7 +558,8 @@ def replay_report(verdicts):
     return report
 
 
-STATE_EVIDENCE = """Each bucket lists a recorded event, its effect, and state_counts (pre-action
+STATE_EVIDENCE = """Read the L1 skill in every bucket as a candidate condition and check it against the recorded facts.
+Each bucket lists its event, effect, skill and state_counts (pre-action
 state IDs mapped to their observed counts in that bucket). Look up each state ID in pre_action_states.
 Use the state's facts directly. If it has an opening_id, reconstruct its opening by merging shared_opening
 with that entry in openings, recursively at nested dictionaries. A state can occur in more than one bucket.
@@ -623,7 +624,7 @@ def proposal_evidence(cards, records):
         "openings": {key: opening_overrides(value, common) for key, value in openings.items()},
         "pre_action_states": states,
         "buckets": [{"bucket_id": card["bucket_id"], "event": card["event"], "effect": card["effect"],
-                     "state_counts": dict(counts[card["bucket_id"]])} for card in cards],
+                     "skill": card["skill"], "state_counts": dict(counts[card["bucket_id"]])} for card in cards],
     }
 
 
@@ -809,23 +810,13 @@ def reflection_payload(inputs, instance, policy, report, cards, model, summary, 
     payload = {"candidate": policy, "verification_counts": report["counts"], "verification_by_event": summary,
                "rule_evidence": evidence,
                "support_regressions": regressions,
-               "failures": [], "trajectories": {}, "related_l1_cards": [],
+               "failures": [], "trajectories": {}, "l1_cards": cards,
                "deferred_record_ids": [r["record_id"] for r in failures]}
-    card_map = {c["bucket_id"]: c for c in cards}
     for failure in failures:
         trial = json.loads(json.dumps(payload))
         case = failure["source"]["case"]
         trial["failures"].append(failure)
         trial["trajectories"][case] = inputs.induction_messages(instance, case)[-1]["content"]
-        related = {c["bucket_id"]: c for c in trial["related_l1_cards"]}
-        related[failure["bucket_id"]] = card_map[failure["bucket_id"]]
-        checked = {a["rule_id"] for a in failure["assessments"]}
-        cited = {bucket_id for rule in policy["rules"] if rule["id"] in checked
-                 for bucket_id in [*supporting(rule), *rule.get("contrast_buckets", [])]}
-        for card in cards:
-            if card["event"] == replay_event(failure) or card["bucket_id"] in cited:
-                related[card["bucket_id"]] = card
-        trial["related_l1_cards"] = list(related.values())
         trial["deferred_record_ids"].remove(failure["record_id"])
         if model.counter(messages(inputs.pyramid_context, instruction, trial)) + 4096 <= model.settings.context_window:
             payload = trial
@@ -852,7 +843,7 @@ def refine(inputs, instance, rows, data, folder, factory, workers, max_reflectio
     if (folder / "SKILL.md").exists() and not manifest.exists():
         raise ValueError("Use a fresh output directory for the refinement workflow")
     workflow = {"input_sha256": signature, "verification_protocol": None if propose_only else protocol,
-                "proposal_evidence_format": "unique_pre_action_states_v1",
+                "proposal_evidence_format": "unique_pre_action_states_with_l1_skills_v2",
                 "max_reflections": max_reflections, "record_count": len(records)}
     if propose_only:
         workflow["mode"] = mode

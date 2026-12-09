@@ -11,7 +11,7 @@ from .replay import JUDGE, summarize, verify
 PROTOCOL = "direct_llm_rule_record_v1"
 REFLECT = """Revise the candidate using the independent LLM verdicts for every rule
 on every public training action. Use rule_counts and verification_by_event
-to locate gaps. Read the judge's reasons alongside the original public evidence.
+to locate gaps. Read all L1 cards alongside the judge's reasons and the original public evidence.
 Preserve supported conditions unless a specific counterexample justifies
 a change. Narrow or split rules with conflicts. An unknown on a different
 event or a false condition is expected and does not justify changing the rule.
@@ -63,17 +63,11 @@ def reflection_payload(inputs, instance, policy, report, cards, model, summary, 
     failures.sort(key=lambda r: (r["record_id"] not in lost, r["verdict"] != "conflict"))
     payload = {"candidate": policy, "verification_counts": report["counts"], "verification_by_event": summary,
                "rule_counts": report["rule_counts"], "support_regressions": regressions, "failures": [],
-               "trajectories": {}, "related_l1_cards": [], "deferred_record_ids": [r["record_id"] for r in failures]}
+               "trajectories": {}, "l1_cards": cards, "deferred_record_ids": [r["record_id"] for r in failures]}
     for row in failures:
         case = row["source"]["case"]
-        cited = {row["bucket_id"], *(c["bucket_id"] for c in payload["related_l1_cards"])}
-        for rule, answer in zip(policy["rules"], row["assessments"], strict=True):
-            if answer["verdict"] != "unknown" or baseline.matches(rule["event"], baseline.replay_event(row)):
-                cited.update(baseline.supporting(rule))
-                cited.update(rule.get("contrast_buckets", []))
         trial = {**payload, "failures": [*payload["failures"], row],
                  "trajectories": {**payload["trajectories"], case: inputs.induction_messages(instance, case)[-1]["content"]},
-                 "related_l1_cards": [card for card in cards if card["bucket_id"] in cited],
                  "deferred_record_ids": [k for k in payload["deferred_record_ids"] if k != row["record_id"]]}
         if model.counter(baseline.messages(inputs.pyramid_context, instruction, trial)) + 4096 <= model.settings.context_window:
             payload = trial
@@ -95,7 +89,7 @@ def refine(inputs, instance, rows, data, folder, factory, workers, max_reflectio
     if (folder / "SKILL.md").exists() and not manifest.exists():
         raise ValueError("Use a fresh output directory for the refinement workflow")
     dump(manifest, {"input_sha256": signature, "verification_protocol": PROTOCOL, "max_reflections": max_reflections,
-                    "proposal_evidence_format": "unique_pre_action_states_v1",
+                    "proposal_evidence_format": "unique_pre_action_states_with_l1_skills_v2",
                     "record_count": len(records), "selection": ["support descending", "conflict ascending", "round ascending"]})
     schema = baseline.scoped_policy_schema(cards)
     validate = lambda value: baseline.validate_policy(baseline.scope_candidate_priorities(value), cards)

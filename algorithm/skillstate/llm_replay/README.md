@@ -53,8 +53,9 @@ Legacy effect buckets omit the family component.
   as conflict. Otherwise any support counts it as support. Remaining records,
   including those checked against an empty policy, count as unknown.
 
-Reflection uses the judgments, original public trajectories and related L1
-cards. Candidate selection ranks record support descending, conflict ascending,
+Every proposal and reflection receives the full L1 skill text for each bucket.
+Reflection also uses the judgments and original public trajectories.
+Candidate selection ranks record support descending, conflict ascending,
 then round ascending. Event-local repairs reuse the selected rules' assessments
 on **all** records. `selection.json` identifies the selected candidate and
 `SKILL.md` contains its rendered policy. For a repaired candidate, inspect
