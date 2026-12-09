@@ -2,16 +2,16 @@
 import hashlib
 import json
 from jsonschema import Draft7Validator
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
 from .bucket_skills import build_tasks, dump
 from . import channel_replay
 from .task_effects import DELTA_INSTRUCTION, PUBLIC_SCHEMAS, SEMANTIC_SCHEMA, SEMANTIC_SCHEMAS
-from .l1_support import encode, support
+from .l1_support import encode
 
-PROPOSE = """Propose one coherent operational skill for this environment from the L1
-cards and cross-bucket contrasts. Each rule must describe its applicability and
+PROPOSE = """Propose one coherent operational skill for this environment from the recorded
+states and bucket effects. Each rule must describe its applicability and
 the concrete action or predicted result. Use stable rule IDs and cite supporting
 bucket IDs. Resolve competing decisions in one explicit order where evidence
 supports an order. Incorrect feedback only excludes the submitted label for that
@@ -282,9 +282,11 @@ def scope_candidate_priorities(value):
     return {**value, "rules": rules, "unresolved": unresolved}
 
 
-def messages(context, instruction, payload):
+def messages(context, instruction, payload, *, compact=False):
+    separators = (",", ":") if compact else None
     return [{"role": "system", "content": "Use the public task context to interpret evidence.\n\n" + context},
-            {"role": "user", "content": instruction + "\n\n" + json.dumps(payload, ensure_ascii=False)}]
+            {"role": "user", "content": instruction + "\n\n" +
+             json.dumps(payload, ensure_ascii=False, separators=separators)}]
 
 
 def unique_keys(pairs):
@@ -556,6 +558,75 @@ def replay_report(verdicts):
     return report
 
 
+STATE_EVIDENCE = """Each bucket lists a recorded event, its effect, and state_counts (pre-action
+state IDs mapped to their observed counts in that bucket). Look up each state ID in pre_action_states.
+Use the state's facts directly. If it has an opening_id, reconstruct its opening by merging shared_opening
+with that entry in openings, recursively at nested dictionaries. A state can occur in more than one bucket.
+Cite the bucket IDs as evidence. Use the recorded facts in rule conditions, never the state or opening IDs."""
+
+
+def common_opening_fields(openings):
+    """Find the opening fields that can be shared without losing any recorded values."""
+    common = {}
+    for key, value in openings[0].items():
+        if not all(key in opening for opening in openings[1:]):
+            continue
+        values = [opening[key] for opening in openings]
+        if all(encode(other) == encode(value) for other in values[1:]):
+            common[key] = value
+        elif all(isinstance(other, dict) for other in values):
+            nested = common_opening_fields(values)
+            if nested:
+                common[key] = nested
+    return common
+
+
+def opening_overrides(opening, common):
+    overrides = {}
+    for key, value in opening.items():
+        if key not in common:
+            overrides[key] = value
+        elif encode(value) != encode(common[key]):
+            nested = opening_overrides(value, common[key])
+            if nested:
+                overrides[key] = nested
+    return overrides
+
+
+def proposal_evidence(cards, records):
+    """List each pre-action state once and retain the multiplicity of every bucket member."""
+    state_ids, opening_ids = {}, {}
+    states, openings = {}, {}
+    counts = defaultdict(Counter)
+    for record in records:
+        condition = record["condition"]
+        key = encode(condition)
+        if key not in state_ids:
+            state_id = f"S{len(states) + 1}"
+            state_ids[key] = state_id
+            facts = dict(condition)
+            state = {"facts": facts}
+            if isinstance(facts.get("opening"), dict):
+                opening = facts.pop("opening")
+                opening_key = encode(opening)
+                if opening_key not in opening_ids:
+                    opening_id = f"O{len(openings) + 1}"
+                    opening_ids[opening_key] = opening_id
+                    openings[opening_id] = opening
+                state["opening_id"] = opening_ids[opening_key]
+            states[state_id] = state
+        counts[record["bucket_id"]][state_ids[key]] += 1
+
+    common = common_opening_fields(list(openings.values())) if openings else {}
+    return {
+        "shared_opening": common,
+        "openings": {key: opening_overrides(value, common) for key, value in openings.items()},
+        "pre_action_states": states,
+        "buckets": [{"bucket_id": card["bucket_id"], "event": card["event"], "effect": card["effect"],
+                     "state_counts": dict(counts[card["bucket_id"]])} for card in cards],
+    }
+
+
 def prepare(rows, data, instance):
     tasks = build_tasks(data, instance)
     if len(rows) != len(tasks) or any(row["bucket"] != task for row, task in zip(rows, tasks)):
@@ -566,14 +637,10 @@ def prepare(rows, data, instance):
             for row in leaf["members"]:
                 sources[row["case"], row["action_id"]] = row
     cards, records = [], []
-    contrasts = defaultdict(list)
     for row in rows:
         bucket = row["bucket"]
         cards.append({"bucket_id": bucket["id"], "n": len(bucket["evidence"]),
                       "event": bucket["event"], "effect": bucket["effect"], "skill": row["skill"]})
-        event_key = json.dumps(bucket["event"], sort_keys=True)
-        contrasts[event_key].append({"bucket_id": bucket["id"], "effect": bucket["effect"],
-                                     "condition_statistics": support(bucket)})
         for member in bucket["evidence"]:
             source = sources[member["case"], member["action_id"]]
             records.append({"record_id": f"{member['case']}/{member['action_id']}",
@@ -583,7 +650,7 @@ def prepare(rows, data, instance):
                 records[-1]["task_event"] = bucket["event"]
             if data.get("schema") == SEMANTIC_SCHEMA:
                 records[-1]["bucket_schema"] = data["schema"]
-    return cards, [{"event": json.loads(key), "buckets": buckets} for key, buckets in contrasts.items()], records
+    return cards, proposal_evidence(cards, records), records
 
 
 def render(policy):
@@ -770,10 +837,10 @@ def reflection_payload(inputs, instance, policy, report, cards, model, summary, 
 def refine(inputs, instance, rows, data, folder, factory, workers, max_reflections=3):
     if not 0 <= max_reflections <= 3:
         raise ValueError("At most three reflection rounds are supported")
-    cards, contrasts, records = prepare(rows, data, instance)
+    cards, evidence, records = prepare(rows, data, instance)
     folder.mkdir(parents=True, exist_ok=True)
     protocol = "parameterized_rule_replay_v6_json_object"
-    signature = hashlib.sha256(json.dumps([protocol, cards, contrasts, records, inputs.pyramid_context, max_reflections],
+    signature = hashlib.sha256(json.dumps([protocol, cards, evidence, records, inputs.pyramid_context, max_reflections],
                                         sort_keys=True).encode()).hexdigest()
     manifest = folder / "refinement.json"
     if manifest.exists() and json.loads(manifest.read_bytes())["input_sha256"] != signature:
@@ -781,6 +848,7 @@ def refine(inputs, instance, rows, data, folder, factory, workers, max_reflectio
     if (folder / "SKILL.md").exists() and not manifest.exists():
         raise ValueError("Use a fresh output directory for the refinement workflow")
     dump(manifest, {"input_sha256": signature, "verification_protocol": protocol, "max_reflections": max_reflections,
+                    "proposal_evidence_format": "unique_pre_action_states_v1",
                     "record_count": len(records), "selection": ["support descending", "conflict ascending", "round ascending"]})
     schema = scoped_policy_schema(cards)
     validate = lambda value: validate_policy(scope_candidate_priorities(value), cards)
@@ -796,7 +864,7 @@ def refine(inputs, instance, rows, data, folder, factory, workers, max_reflectio
             instructions += DELTA_INSTRUCTION
         proposal = proposal.replace(LEGACY_INVENTORY, instructions)
         reflection = reflection.replace(LEGACY_INVENTORY, instructions)
-    prompt = messages(inputs.pyramid_context, proposal, {"l1_cards": cards, "cross_bucket_contrast": contrasts})
+    prompt = messages(inputs.pyramid_context, proposal + "\n\n" + STATE_EVIDENCE, evidence, compact=True)
     candidates = []
     stopped = {}
     for round_id in range(max_reflections + 1):

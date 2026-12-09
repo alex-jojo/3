@@ -131,7 +131,7 @@ def synthesis_messages(public_context, rows):
             {"role": "user", "content": USER + "\n\n" + json.dumps(cards, ensure_ascii=False, separators=(",", ":"))}]
 
 
-def run_instance(inputs, instance, args, factory):
+def run_instance(inputs, instance, args, factory, *, propose_only=False):
     from .l2_refinement import refine
     from .effect_buckets import for_family
     data = for_family(json.loads(args.buckets.read_bytes()), inputs.family)
@@ -149,7 +149,7 @@ def run_instance(inputs, instance, args, factory):
     rows = json.loads((l1_root / instance / "skills.json").read_bytes())
     folder = args.output / "L2" / scope / instance
     refine(inputs, instance, rows, data, folder,
-           factory, args.workers, args.max_reflections)
+           factory, args.workers, args.max_reflections, propose_only=propose_only)
 
 
 def main():
@@ -163,6 +163,7 @@ def main():
     parser.add_argument("--workers", type=int, default=6)
     parser.add_argument("--l1-root", type=Path, help="Reuse completed L1 outputs from this directory")
     parser.add_argument("--max-reflections", type=int, choices=range(4), default=3)
+    parser.add_argument("--propose-only", action="store_true", help="Write the first L2 proposal without replay")
     args = parser.parse_args()
     from skill_experiments.family_inputs import FamilyInputs
     from .python_triples import resolve
@@ -178,7 +179,7 @@ def main():
         try:
             family, _ = resolve(instance, args.family or families.get(instance))
             inputs = FamilyInputs(family, instance)
-            run_instance(inputs, instance, args, factory)
+            run_instance(inputs, instance, args, factory, propose_only=args.propose_only)
             results[instance] = {"status": "completed"}
         except Exception as exc:
             print(instance, repr(exc), flush=True)
