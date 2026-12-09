@@ -50,6 +50,46 @@ class RefinementTests(unittest.TestCase):
         self.assertIn("output limit", attempts[1][1])
         self.assertIn("schema mismatch", attempts[2][1])
 
+    def test_public_derived_replay_normalizes_only_null_channels(self):
+        added = {"path": "/available_outputs", "op": "added", "after": {}}
+        missing = {"path": "/output:tune_unit", "op": "missing_after"}
+        state = {"kind": "state_diff", "changes": [added], "compared": True, "missing": []}
+        record = {"record_id": "one", "condition": {}, "effect": {"state": state},
+                  "source": {"schema": "public_action_v3", "case": "test", "event": {"name": "inspect"},
+                             "state_diff": [added], "complete_transition": True}}
+        rule = {**pack_rule("inspect", 1), "event": record["source"]["event"], "result": {"derive": "Use stock."}}
+        def check(reply_predictions):
+            prompts = []
+            class Judge:
+                settings = SimpleNamespace(extraction_tokens=4096)
+                def generate(self, prompt, *args, **kwargs):
+                    prediction = reply_predictions[len(prompts)]
+                    prompts.append(prompt[-1]["content"])
+                    return SimpleNamespace(skill=lambda: json.dumps({"r1": {**answer("yes"), "prediction": prediction}}))
+            with tempfile.TemporaryDirectory() as tmp:
+                report = verify("", {"rules": [rule]}, [record], lambda path: Judge(), Path(tmp), "W", 1)
+            return report["records"][0], prompts
+
+        row, prompts = check([{"state": state, "observations": None, "feedback": None}])
+        self.assertEqual(len(prompts), 1)
+        self.assertEqual(row["prediction"], {"state": state})
+        self.assertEqual(row["channels"], {"state": "support", "feedback": "unknown", "observations": "unknown"})
+        row, _ = check([{"feedback": None}])
+        self.assertIsNone(row["prediction"])
+        self.assertEqual(row["verdict"], "unknown")
+        invalid = {"state": {**state, "changes": [missing]}, "feedback": None}
+        valid = {"state": {**state, "changes": [], "missing": [missing]}, "feedback": None}
+        row, prompts = check([invalid, valid])
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("state.missing", prompts[1])
+        self.assertEqual(row["prediction"], {"state": valid["state"]})
+        no_changes = {"state": {"kind": "state_diff", "missing": [missing]}}
+        row, prompts = check([no_changes, valid])
+        self.assertIn("state.changes is required", prompts[1])
+        for prediction in (invalid, no_changes, {}, {"typo": None, "feedback": None}):
+            with self.subTest(prediction=prediction), self.assertRaisesRegex(ValueError, "schema mismatch"):
+                check([prediction] * 3)
+
     def test_replay_checks_schema_and_retries_with_error(self):
         schema = {"type": "object", "properties": {"prediction": {"anyOf": [
             {"type": "null"}, {"type": "array", "items": {"type": "integer", "minimum": 1}}]}},

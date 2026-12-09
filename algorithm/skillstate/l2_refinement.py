@@ -302,7 +302,22 @@ class InvalidCandidate(ValueError):
     """Candidate generation completed but all final validation attempts failed."""
 
 
-def request(factory, folder, prompt, schema, validate, metadata, *, candidate_cards=None):
+def omit_null_channels(value):
+    """Canonicalize absent public effect channels in a parsed replay response."""
+    if not isinstance(value, dict):
+        return
+    for answer in value.values():
+        prediction = answer.get("prediction") if isinstance(answer, dict) else None
+        if not isinstance(prediction, dict) or not prediction:
+            continue
+        for name in channel_replay.CHANNELS:
+            if name in prediction and prediction[name] is None:
+                del prediction[name]
+        if not prediction:
+            answer["prediction"] = None
+
+
+def request(factory, folder, prompt, schema, validate, metadata, *, candidate_cards=None, public_channels=False):
     folder.mkdir(parents=True, exist_ok=True)
     replay = metadata.get("phase") == "verification"
     response_format = {"type": "json_schema", "json_schema": {"name": "result", "schema": schema}}
@@ -315,6 +330,8 @@ def request(factory, folder, prompt, schema, validate, metadata, *, candidate_ca
 
     def checked(value):
         if replay:
+            if public_channels:
+                omit_null_channels(value)
             error = next(validator.iter_errors(value), None)
             if error is not None:
                 raise ValueError(f"Response schema mismatch at {list(error.absolute_path)}: {error.message}")
@@ -355,6 +372,10 @@ def request(factory, folder, prompt, schema, validate, metadata, *, candidate_ca
             except ValueError as exc:
                 if replay or candidate_cards:
                     feedback = str(exc)
+                    if public_channels:
+                        feedback += (" Omit unpredicted channels. For state_diff, state.changes is required. "
+                                     "Use [] when there are no observed changes. Put missing_before and "
+                                     "missing_after in state.missing with only path and op.")
                     if candidate_cards and retry == 2:
                         raise InvalidCandidate(feedback) from exc
                 raise
@@ -541,7 +562,8 @@ def verify(context, policy, records, factory, folder, instance, workers):
             instruction += DELTA_INSTRUCTION
         answers = request(factory, path, messages(context, instruction, payload), object_schema(specs), validate,
                          {"endpoint": "extraction", "phase": "verification", "instance": instance,
-                          "case": record["source"]["case"], "record_id": record["record_id"]})
+                          "case": record["source"]["case"], "record_id": record["record_id"]},
+                         public_channels=record["source"].get("schema") == "public_action_v3")
         return assess_record(record, rules, {aliases[k]: v for k, v in answers.items()}, overrides)
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
