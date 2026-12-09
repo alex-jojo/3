@@ -51,7 +51,7 @@ class ReplayTests(unittest.TestCase):
 
         def reply(payload, metadata):
             if metadata["phase"] == "bucket_skill":
-                return {"draft": "The recorded contact matched the reference.", "condition_ids": []}
+                return {"skill": "The recorded contact matched the reference."}
             if metadata["phase"] == "propose":
                 return {"rules": [candidate], "unresolved": []}
             history = payload["record"]

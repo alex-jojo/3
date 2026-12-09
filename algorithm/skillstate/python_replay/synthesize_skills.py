@@ -1,4 +1,4 @@
-"""Generate checked L1 cards and synthesize one L2 skill per instance."""
+"""Generate model-authored L1 cards and synthesize one L2 skill per instance."""
 import argparse
 import json
 import subprocess
@@ -11,7 +11,6 @@ from urllib.request import Request, urlopen
 
 from .task_effects import PUBLIC_SCHEMAS
 from .bucket_skills import dump, generate_instance
-from .l1_support import support
 
 SYSTEM = """Use the public task context below to interpret fields, actions, and feedback. You are synthesizing one clean, non-contradictory operational SKILL.md for a single environment instance from a set of bucket-level observation cards. Treat the cards as evidence, not as infallible rules."""
 
@@ -120,13 +119,10 @@ def synthesis_messages(public_context, rows):
     cards = []
     for row in rows:
         bucket = row["bucket"]
-        ids = set(row["condition_ids"])
-        facts = [{"field": field["field"], "value": value["value"], "count": value["count"]}
-                 for field in support(bucket)["fields"] for value in field["values"] if value["id"] in ids]
         members = [{key: member[key] for key in ("case", "action_id", "condition", "outcome", "terminal_feedback")
                     if key in member} for member in bucket["evidence"]]
         cards.append({"bucket_id": bucket["id"], "n": len(members), "event": bucket["event"],
-                      "effect": bucket["effect"], "candidate_pre_action_facts": facts, "members": members})
+                      "effect": bucket["effect"], "skill": row["skill"], "members": members})
     return [{"role": "system", "content": SYSTEM + "\n\n" + public_context},
             {"role": "user", "content": USER + "\n\n" + json.dumps(cards, ensure_ascii=False, separators=(",", ":"))}]
 

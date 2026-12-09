@@ -2,7 +2,7 @@
 
 This package preserves the Python-comparison SkillState pipeline from
 [`273f6019`](https://github.com/alex-jojo/3/commit/273f60192ed16e4c02049fff9c2dc28ad364c9f4).
-The versioned source, original prompts and regression tests live in this
+The source, prompts and regression tests live in this
 directory so the replay protocol can be used independently of changes to the
 parent package. The projection imports the shared benchmark trajectory reader
 from the `algorithm` package.
@@ -10,8 +10,9 @@ from the `algorithm` package.
 ## Replay protocol
 
 1. Project public training trajectories into pre-action conditions, events and
-   observed effects. Group the records by effect and event and generate one
-   L1 card per bucket.
+   observed effects. Group the records by effect and event. Python counts all
+   observed pre-action condition values and missing entries. The author model
+   uses those counts and the member records to write the L1 card.
 2. Propose one JSON policy per instance from all its L1 cards. Each rule records
    its event scope, pre-action condition, predicted result and evidence.
 3. For every public historical action, match the recorded event to the rules'

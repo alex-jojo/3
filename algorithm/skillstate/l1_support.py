@@ -1,4 +1,4 @@
-"""Count recorded pre-action facts and verify claims before publishing a bucket skill."""
+"""Count recorded pre-action condition values across all members of a bucket."""
 import json
 from .task_effects import PUBLIC_SCHEMAS
 from collections import Counter
@@ -23,8 +23,8 @@ def support(bucket):
     def add(label, values):
         counts = Counter(encode(v) for v in values if v is not None)
         fields.append({"field": label, "missing": len(rows) - sum(counts.values()),
-                       "values": [{"id": f"f{len(fields)+1}v{n}", "value": json.loads(v), "count": count}
-                                  for n, (v, count) in enumerate(sorted(counts.items()), 1)]})
+                       "values": [{"value": json.loads(v), "count": count}
+                                  for v, count in sorted(counts.items())]})
 
     public = bucket.get("schema") in PUBLIC_SCHEMAS
     for path in sorted(set().union(*(r.keys() for r in rows))):
@@ -56,36 +56,3 @@ def support(bucket):
                 add(f"{label}[position {pos + 1}]", [
                     v[pos] if isinstance(v, str) and pos < len(v) else None for v in values])
     return {"members": len(rows), "fields": fields}
-
-
-def selection_format(bucket):
-    stats = support(bucket)
-    eligible = [v["id"] for f in stats["fields"] for v in f["values"] if v["count"] == stats["members"]]
-    choices = {"type": "array", "items": {"type": "string"}}
-    if eligible:
-        choices["items"]["enum"] = eligible
-    else:
-        choices["maxItems"] = 0
-    schema = {"type": "object", "properties": {"draft": {"type": "string"}, "condition_ids": choices},
-              "required": ["draft", "condition_ids"], "additionalProperties": False}
-    return {"type": "json_schema", "json_schema": {"name": "bucket_skill", "schema": schema}}
-
-
-def checked_record(bucket, raw):
-    result = json.loads(raw)
-    draft, ids = result["draft"], result["condition_ids"]
-    if not isinstance(draft, str) or not draft.strip() or not isinstance(ids, list):
-        raise ValueError("Expected a nonempty draft and a list of condition IDs")
-    stats = support(bucket)
-    n = stats["members"]
-    common = {v["id"]: f"{f['field']} = {encode(v['value'])}" for f in stats["fields"]
-              for v in f["values"] if v["count"] == n}
-    if any(not isinstance(i, str) or i not in common for i in ids):
-        raise ValueError("Selected conditions must be recorded facts with full bucket support")
-    ids = list(dict.fromkeys(ids))
-    conditions = ", ".join(common[i] for i in ids)
-    scope = f"The selected pre-action facts held in {n}/{n} records: {conditions}." if ids else (
-        "No informative shared pre-action fact was selected.")
-    skill = f"{scope} In these {n} records, event {encode(bucket['event'])} had recorded effect {encode(bucket['effect'])}."
-    return {"skill": skill, "model_draft": draft, "condition_ids": ids,
-            "validated_members": n}

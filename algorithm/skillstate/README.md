@@ -2,7 +2,7 @@
 
 See [Python replay](python_replay/) for the versioned pipeline that uses structured model predictions and Python verdicts.
 
-The input is the public training trajectory rendered by the benchmark's `FamilyInputs`. Projection, state comparison, grouping and the coverage audit use Python. L1 uses an author model to select supported conditions. L2 proposes rules and judges applicability, then Python compares predictions with the observed channels.
+The input is the public training trajectory rendered by the benchmark's `FamilyInputs`. Projection, state comparison, grouping and the coverage audit use Python. For each L1 bucket, Python counts all observed pre-action condition values and missing entries. The author model uses those counts and the member records to write the L1 card. L2 receives the model's original paragraph. L2 proposes rules and judges applicability, then Python compares predictions with the observed channels.
 
 Every L2 proposal and reflection receives the full L1 skill text for each bucket
 in the instance. Proposals pair each skill with its recorded event, effect and

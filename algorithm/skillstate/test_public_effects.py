@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 
-from .bucket_skills import build_tasks
+from .bucket_skills import bucket_messages, build_tasks
 from .effect_buckets import for_family, group, observed_effect
 from .l2_refinement import assess_record, prepare, scoped_policy_schema, validate_policy, verify
 from .public_steps import extract_steps
@@ -165,6 +165,18 @@ class PublicEffectsTests(unittest.TestCase):
         self.assertEqual(verdict["channels"]["feedback"], "conflict")
         self.assertEqual(verdict["verdict"], "conflict")
 
+    def test_l1_prompt_includes_partial_and_missing_condition_counts(self):
+        evidence = [{"condition": facts} for facts in (
+            {"gift_wrap": True}, {"gift_wrap": True}, {"gift_wrap": False}, {})]
+        bucket = {"event": {"tool": "pack"}, "effect": {"reward": 1}, "evidence": evidence}
+        payload = json.loads(bucket_messages({}, bucket)[1]["content"].rsplit("\n\n", 1)[1])
+        stats = payload["condition_statistics"]
+        self.assertEqual(stats["members"], 4)
+        field, = stats["fields"]
+        self.assertEqual(field["field"], "gift_wrap")
+        self.assertEqual(field["missing"], 1)
+        self.assertEqual({v["value"]: v["count"] for v in field["values"]}, {True: 2, False: 1})
+
     def test_synthesis_entry_point_consumes_public_buckets(self):
         from .synthesize_skills import run_instance
         rows = project("state_prediction", "R01", {
@@ -173,13 +185,16 @@ class PublicEffectsTests(unittest.TestCase):
         rule = {"id": "r", "when": "AB is present", "event": {"key": "K1"},
                 "result": {"fixed": observed_effect(rows[0])}, "supporting_buckets": ["R01-001"],
                 "contrast_buckets": [], "overrides": []}
+        authored_skill = "At step 1, pressing K1 with AB present added BD."
+        proposals = []
         class Model:
             settings = SimpleNamespace(extraction_tokens=2048)
             def generate(self, messages, budget, metadata, **options):
                 phase = metadata["phase"]
                 if phase == "bucket_skill":
-                    value = {"draft": "One observed transition.", "condition_ids": []}
+                    value = {"skill": authored_skill}
                 elif phase == "propose":
+                    proposals.append(messages[-1]["content"])
                     value = {"rules": [rule], "unresolved": []}
                 else:
                     value = {"r1": {"applies": "yes", "reason": "AB is present."}}
@@ -192,6 +207,11 @@ class PublicEffectsTests(unittest.TestCase):
                                    max_reflections=0)
             inputs = SimpleNamespace(family="state_prediction", pyramid_context="Public rail task")
             run_instance(inputs, "R01", args, lambda path: Model())
+            l1 = root / "L1" / "state_prediction" / "R01"
+            row, = json.loads((l1 / "skills.json").read_bytes())
+            self.assertEqual(row["skill"], authored_skill)
+            self.assertEqual(row, json.loads((l1 / "R01-001" / "skill.json").read_bytes()))
+            self.assertIn(authored_skill, proposals[0])
             output = root / "L2" / "state_prediction" / "R01"
             self.assertTrue((output / "SKILL.md").is_file())
             report = json.loads((output / "round-0/verification.json").read_bytes())

@@ -1,6 +1,6 @@
 # SkillState with direct LLM replay
 
-This variant shares public input projection, L1 cards, candidate policy format
+This variant shares public input projection, model-authored L1 cards, candidate policy format
 and model settings with `../python_replay`. Each verification call presents one
 candidate rule (condition, event, predicted outcome) and one public training
 action (pre-action facts, concrete event, observed outcome and available
