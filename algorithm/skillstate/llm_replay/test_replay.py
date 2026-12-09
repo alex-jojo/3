@@ -1,0 +1,170 @@
+"""Exercise the direct verdict contract and its synthesis entry point offline."""
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+from ..python_replay.bucket_skills import build_tasks
+from ..python_replay.effect_buckets import group
+from ..python_replay.public_steps import extract_steps
+from .l2_refinement import restore_exact_events, support_regressions
+from .replay import historical_evidence, summarize, verify
+from .synthesize_skills import run_instance
+
+
+def rule(rid, tool="pack"):
+    return {"id": rid, "when": "Gift wrap is requested.", "event": {"tool": tool},
+            "result": {"fixed": {"reward": {"kind": "feedback", "value": 1}}},
+            "overrides": [], "supporting_buckets": ["GB01-001"], "contrast_buckets": []}
+
+
+def answer(rid, label):
+    return {"rule_id": rid, "verdict": label, "reason": "The recorded receipt supplies the evidence."}
+
+
+class Model:
+    settings = SimpleNamespace(context_window=32768, extraction_tokens=4096)
+
+    def __init__(self, callback):
+        self.callback = callback
+
+    def counter(self, prompt):
+        return len(json.dumps(prompt)) // 4
+
+    def generate(self, prompt, budget, metadata, **kwargs):
+        payload = json.loads(prompt[-1]["content"].split("\n\nCorrect the previous validation error")[0].rsplit("\n\n", 1)[1])
+        result = self.callback(payload, metadata)
+        return SimpleNamespace(skill=lambda: json.dumps(result))
+
+
+class ReplayTests(unittest.TestCase):
+    def test_public_semantic_buckets_through_fresh_l1_and_direct_replay(self):
+        source = list(extract_steps("multi_select", "OL01", "H1", {
+            "work_order": {"reference": {"contact": "Ann"}},
+            "step/1": {"action": {"tool": "write_section", "arguments": {
+                "section": "b", "fields": {"contact": "Ann"}}}, "reward": 1}}))
+        data = group(source)
+        bucket, = build_tasks(data, "OL01")
+        candidate = {**rule("R1"), "event": bucket["event"], "when": "The contact matches the reference.",
+                     "result": {"fixed": bucket["effect"]}, "supporting_buckets": [bucket["id"]]}
+
+        def reply(payload, metadata):
+            if metadata["phase"] == "bucket_skill":
+                return {"draft": "The recorded contact matched the reference.", "condition_ids": []}
+            if metadata["phase"] == "propose":
+                return {"rules": [candidate], "unresolved": []}
+            history = payload["record"]
+            self.assertEqual(history["task_event"], bucket["event"])
+            self.assertEqual(history["event"]["arguments"]["fields"]["contact"], "Ann")
+            self.assertEqual(history["observed"]["feedback"]["reward"], 1)
+            self.assertEqual(payload["rule"]["outcome"], candidate["result"])
+            return answer("R1", "support")
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            args = SimpleNamespace(buckets=root / "buckets.json", output=root, l1_root=None,
+                                   workers=1, gpu=0, max_reflections=0)
+            args.buckets.write_text(json.dumps(data))
+            inputs = SimpleNamespace(family="multi_select", pyramid_context="Public writing task")
+            run_instance(inputs, "OL01", args, lambda _: Model(reply))
+            folder = root / "L2" / "multi_select" / "OL01"
+            report = json.loads((folder / "round-0" / "verification.json").read_bytes())
+            self.assertEqual(report["rule_counts"]["R1"], {"support": 1, "conflict": 0, "unknown": 0})
+
+    def test_all_pairs_and_resume_through_synthesis(self):
+        source = {"instance": "GB01", "case": "H1", "action_id": "step/1", "condition": {"gift_wrap": True},
+                  "event": {"tool": "pack"}, "outcome": {"reward": 1}, "refs": {}, "missing_outcome_fields": []}
+        data = group([source, {**source, "action_id": "step/2", "event": {"tool": "seal"}}])
+        rows = [{"bucket": bucket, "skill": "The action earned one point.", "condition_ids": []}
+                for bucket in build_tasks(data, "GB01")]
+        calls = []
+        policy = {"rules": [rule("R1"), {**rule("R2", "seal"), "supporting_buckets": ["GB01-002"]}],
+                  "unresolved": []}
+
+        def reply(payload, metadata):
+            calls.append(metadata["phase"])
+            if metadata["phase"] == "propose":
+                return policy
+            if metadata["phase"] == "reflection":
+                self.assertEqual(payload["rule_counts"]["R2"], {"support": 0, "conflict": 1, "unknown": 1})
+                self.assertTrue(payload["trajectories"])
+                return {"rules": [rule("R1")], "unresolved": []}
+            history, candidate = payload["record"], payload["rule"]
+            self.assertEqual(history["observed"]["outcome"], {"reward": 1})
+            self.assertEqual(history["condition"], source["condition"])
+            self.assertEqual(candidate["outcome"], rule("R1")["result"])
+            # Deliberately return conflict for the matching R2 despite reward=1.
+            # A Python outcome comparator would silently turn it into support.
+            label = "unknown"
+            if candidate["event"] == history["event"]:
+                label = "conflict" if candidate["rule_id"] == "R2" else "support"
+            return answer(candidate["rule_id"], label)
+
+        inputs = SimpleNamespace(family="multi_select", pyramid_context="Public instructions",
+                                 induction_messages=lambda *args: [{"content": "The original public trajectory."}])
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            args = SimpleNamespace(buckets=root / "buckets.json", l1_root=root / "l1", output=root / "result",
+                                   workers=2, max_reflections=1)
+            args.buckets.write_text(json.dumps(data))
+            (args.l1_root / "GB01").mkdir(parents=True)
+            (args.l1_root / "GB01" / "skills.json").write_text(json.dumps(rows))
+            run_instance(inputs, "GB01", args, lambda _: Model(reply))
+            folder = args.output / "L2" / "GB01"
+            report = json.loads((folder / "round-0" / "verification.json").read_bytes())
+            self.assertEqual(calls.count("verification"), 6)
+            self.assertEqual(report["rule_counts"]["R1"], {"support": 1, "conflict": 0, "unknown": 1})
+            self.assertEqual(report["records"][1]["assessments"][1], answer("R2", "conflict"))
+            self.assertEqual(json.loads((folder / "selection.json").read_bytes())["selected_round"], 1)
+            self.assertIn("**R1**", (folder / "SKILL.md").read_text())
+            run_instance(inputs, "GB01", args, lambda _: Model(self.fail))
+
+    def test_invalid_answers_fail_without_counting_unknown(self):
+        record = {"record_id": "H1", "source": {"case": "H1", "event": {}}, "condition": {}, "effect": {}}
+        for bad in (answer("other", "support"), answer("R1", "yes"), {**answer("R1", "unknown"), "reason": " "}):
+            with self.subTest(bad=bad), tempfile.TemporaryDirectory() as temp:
+                folder = Path(temp)
+                with self.assertRaisesRegex(ValueError, "schema mismatch"):
+                    verify("", {"rules": [rule("R1")]}, [record], lambda _: Model(lambda *_: bad), folder, "GB01", 1)
+                self.assertEqual(len(list(folder.rglob("error.json"))), 3)
+                self.assertFalse(list(folder.rglob("result.json")))
+                empty = verify("", {"rules": []}, [record], self.fail, folder, "GB01", 1)
+                self.assertEqual(empty["counts"]["unknown"], 1)
+                self.assertEqual(empty["rule_counts"], {})
+
+    def test_public_and_legacy_evidence_stays_action_local(self):
+        source = {"event": {"submitted": "A"}, "feedback": {"terminal.feedback": {"correct": False}},
+                  "observations": {"message": "Try again"}, "after_state": {}, "state_diff": [],
+                  "terminal_result": {"task_success": True, "later_step": 99}}
+        record = {"source": source, "effect": {}, "task_event": {"submitted": "*"}, "condition": {"input": "x"}}
+        evidence = historical_evidence(record)
+        self.assertEqual(evidence["event"], {"submitted": "A"})
+        self.assertEqual(evidence["task_event"], record["task_event"])
+        self.assertEqual(evidence["observed"]["feedback"], source["feedback"])
+        self.assertEqual(evidence["observed"]["observations"], source["observations"])
+        self.assertNotIn("task_success", json.dumps(evidence))
+        record["effect"] = {"terminal_result": {"kind": "terminal_feedback", "value": {"task_success": True}}}
+        self.assertEqual(historical_evidence(record)["observed"]["terminal_feedback"], {"task_success": True})
+        self.assertNotIn("later_step", json.dumps(historical_evidence(record)))
+
+    def test_hybrid_restores_complete_rule_columns(self):
+        rules = [rule("R1"), {**rule("R2", "seal"), "supporting_buckets": ["GB01-002"]}]
+        cards = [{"bucket_id": r["supporting_buckets"][0], "event": r["event"], "effect": r["result"]["fixed"]}
+                 for r in rules]
+        records = [{"record_id": str(i), "source": {"event": r["event"]}, "bucket_id": c["bucket_id"]}
+                   for i, (r, c) in enumerate(zip(rules, cards))]
+
+        def candidate(n, labels):
+            pairs = {str(i): [answer(r["id"], verdict) for r, verdict in zip(rules, row)]
+                     for i, row in enumerate(labels)}
+            report = summarize(records, ["R1", "R2"], pairs)
+            return {"round": n, "policy": {"rules": rules, "unresolved": []}, "report": report}
+
+        old = candidate(0, [("support", "unknown"), ("unknown", "unknown")])
+        new = candidate(1, [("conflict", "unknown"), ("unknown", "support")])
+        new["regressions"] = support_regressions(old, new)
+        hybrid = restore_exact_events(old, new, cards, records)
+        self.assertEqual(hybrid["report"]["counts"]["support"], 2)
+        for counts in hybrid["report"]["rule_counts"].values():
+            self.assertEqual(counts, {"support": 1, "conflict": 0, "unknown": 1})

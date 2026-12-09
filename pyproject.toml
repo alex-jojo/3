@@ -15,6 +15,7 @@ packages = [
     "algorithm",
     "algorithm.skillstate",
     "algorithm.skillstate.python_replay",
+    "algorithm.skillstate.llm_replay",
     "bool",
     "code_review_routing_pilot",
     "component_upgrade_env",
