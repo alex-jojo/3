@@ -110,6 +110,10 @@ def refine_group(inputs, instance, cards, evidence, records, bucket_schema, fold
         proposal += "\n" + grouped.SCOPE
         reflection = reflection.replace(" and the original public evidence", " and the action-local evidence") + "\n" + grouped.SCOPE
         reflection = reflection.replace("independent LLM verdicts", "per-pair verdicts (explicit action mismatches are prefiltered as unknown)")
+        reflection += ("\nRecord counts use effective policy verdicts after transitive overrides. "
+                       "Rule counts include shadowed rules for diagnosis. An overridden_by entry "
+                       "identifies an applicable higher-priority rule. A shadowed counterexample "
+                       "alone does not contradict the effective prediction.")
         validate = grouped.candidate_validator(family, cards, schema)
         signature = grouped.signature(signature, family, proposal, reflection, schema, factory, folder)
     manifest = folder / "refinement.json"

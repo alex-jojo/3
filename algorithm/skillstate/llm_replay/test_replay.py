@@ -49,7 +49,7 @@ class ReplayTests(unittest.TestCase):
 
         def reply(payload, metadata):
             calls.append(metadata["rule_id"])
-            return answer(metadata["rule_id"], "conflict")
+            return {**answer(metadata["rule_id"], "conflict"), "applies": "yes"}
 
         with tempfile.TemporaryDirectory() as tmp:
             args = ("", {"rules": rules}, [record])
@@ -65,6 +65,36 @@ class ReplayTests(unittest.TestCase):
                       {"tool": "pack", "arguments": {"absent": "anything"}}):
             self.assertIsNone(literal_mismatch(scope, record))
         self.assertIsNone(literal_mismatch(pack("e"), {**record, "task_event": pack("abstract")}))
+
+    def test_event_policy_executes_overrides_and_preserves_pair_verdicts(self):
+        rules = [{**rule("R1"), "overrides": ["R2"]}, rule("R2")]
+        row = {"record_id": "H1", "source": {"case": "H1", "event": {"tool": "pack"}},
+               "condition": {"gift_wrap": True, "fragile": True}, "effect": {}}
+        row["source"]["outcome"] = {"reward": 1}
+        rules[1].update(when="Fragile is true.", result={"fixed": {"reward": {"kind": "feedback", "value": 0}}})
+        def run(policy, judgments):
+            def judge(payload, metadata):
+                rid = metadata["rule_id"]
+                applies, verdict = judgments[rid]
+                return {**answer(rid, verdict), "applies": applies}
+            with tempfile.TemporaryDirectory() as tmp:
+                return verify("", {"rules": policy}, [row], lambda _: Model(judge), Path(tmp), "GB01", 2,
+                              prefilter=True)
+
+        for applies, verdict, expected, blockers in [
+                ("yes", "support", "support", ["R1"]), ("no", "unknown", "conflict", []),
+                ("unknown", "unknown", "unknown", []), ("yes", "unknown", "unknown", ["R1"])]:
+            with self.subTest(applies=applies, verdict=verdict):
+                report = run(rules, {"R1": (applies, verdict), "R2": ("yes", "conflict")})
+                self.assertEqual(report["counts"][expected], 1)
+                self.assertEqual(report["rule_counts"]["R2"]["conflict"], 1)
+                self.assertEqual(report["records"][0]["assessments"][1]["overridden_by"], blockers)
+        chain = [rules[0], {**rules[1], "overrides": ["R3"]}, rule("R3")]
+        report = run(chain, {"R1": ("yes", "support"), "R2": ("no", "unknown"), "R3": ("yes", "conflict")})
+        self.assertEqual(report["counts"]["support"], 1)
+        self.assertEqual(report["records"][0]["assessments"][2]["overridden_by"], ["R1"])
+        with self.assertRaisesRegex(ValueError, "Only applies=yes"):
+            run(rules, {"R1": ("no", "support"), "R2": ("yes", "conflict")})
 
     def test_public_semantic_buckets_through_fresh_l1_and_direct_replay(self):
         source = list(extract_steps("multi_select", "OL01", "H1", {

@@ -79,7 +79,7 @@ class FamilyTests(unittest.TestCase):
                 self.assertEqual(event, payload['record']['event'])
                 # A deliberately contradictory judge label must survive aggregation.
                 label = 'conflict' if payload['rule']['rule_id'] == 'R1' and event['tool'] == 'pack' else 'support'
-                return answer(payload['rule']['rule_id'], label)
+                return {**answer(payload['rule']['rule_id'], label), 'applies': 'yes'}
             group = payload['event_family']
             tool = group.split(':')[1]
             local = payload.get('buckets', payload.get('l1_cards'))

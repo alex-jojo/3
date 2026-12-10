@@ -85,8 +85,15 @@ buckets group by the task event and retain the concrete actions. Every rule/acti
 literal action or argument mismatch as `unknown` with `source: literal_event_prefilter`.
 A single LLM call checks applicability and outcome for each remaining pair, including
 wildcards, ambiguous bindings and normalized events that differ from the raw action.
+The event-conditioned judge returns `applies` (`yes`, `no`, `unknown`) and `verdict` in
+that call. Record counts use the transitive `overrides` graph. An applicable rule
+shadows lower-priority rules even if its outcome is unknown. If a higher-priority
+rule's applicability is uncertain and could change the decision, the record can be
+`unknown`. Each assessment retains its independent verdict and `overridden_by` for
+diagnosis. Rule counts include shadowed verdicts. Selection uses effective record counts.
 `verification.json` records the logical pair count, prefiltered unknowns and model pairs
-under `replay_pairs`. Use a fresh output directory when switching from exhaustive replay. Reflections receive action-local
+under `replay_pairs`. Use a fresh output directory when switching replay protocols.
+Reflections receive action-local
 failure evidence and changes in support for each rule and record. Set
 `--max-reflections 0` for one proposal and its replay, or use the default of three
 reflections. The highest record support wins, followed by fewest conflicts and
