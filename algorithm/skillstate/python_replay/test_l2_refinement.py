@@ -304,15 +304,43 @@ class RefinementTests(unittest.TestCase):
                  pack_rule("low", 0)]
         self.assertEqual(override_closure(rules)["top"], {"mid", "low"})
         rules[-1]["overrides"] = ["top"]
-        with self.assertRaisesRegex(ValueError, "Cyclic"):
+        with self.assertRaisesRegex(ValueError, "top -> mid -> low -> top"):
             override_closure(rules)
         rules[-1]["overrides"] = []
         rules[-1]["event"] = {"item": "a", "tool": "pack"}
-        with self.assertRaisesRegex(ValueError, "same event"):
+        with self.assertRaisesRegex(ValueError, r'mid cannot override low .*compatible events: \["top"\]'):
             override_closure(rules)
         cards = [{"bucket_id": "B1", "event": rules[0]["event"], "effect": reward(0)}]
         with self.assertRaisesRegex(ValueError, "exact event"):
             validate_policy({"rules": [rules[-1]], "unresolved": []}, cards)
+
+    def test_candidate_retry_explains_conflicting_citations_with_the_rejected_policy(self):
+        card = {"bucket_id": "B1", "event": {"tool": "pack", "item": "x"}, "effect": reward(1)}
+        good = {"rules": [pack_rule("pack", 1)], "unresolved": []}
+        bad = {"rules": [{**good['rules'][0], "contrast_buckets": ["B1", "missing"]}], "unresolved": []}
+        prompts = []
+
+        class Author:
+            settings = SimpleNamespace(extraction_tokens=2048, context_window=32768)
+
+            def counter(self, messages):
+                return len(messages[-1]['content'])
+
+            def generate(self, messages, *args, **kwargs):
+                prompts.append(messages[-1]['content'])
+                return SimpleNamespace(skill=lambda: json.dumps(bad if len(prompts) == 1 else good))
+
+        with tempfile.TemporaryDirectory() as folder:
+            original = [{"role": "user", "content": "Training evidence."}]
+            result = request(lambda _: Author(), Path(folder), original, scoped_policy_schema([card]),
+                             lambda v: validate_policy(v, [card]), {"phase": "propose"}, candidate_cards=[card])
+        self.assertEqual(result, good)
+        self.assertEqual(prompts[0], original[0]['content'])
+        self.assertIn('contrast_buckets cites unknown IDs ["missing"]', prompts[1])
+        self.assertIn('both supporting_buckets and contrast_buckets cite ["B1"]', prompts[1])
+        self.assertIn('Rule IDs in the rejected candidate: ["pack"]', prompts[1])
+        self.assertIn('Bucket IDs in the supplied evidence: ["B1"]', prompts[1])
+        self.assertEqual(json.loads(prompts[1].split('Rejected candidate (data):\n')[1]), bad)
 
     def test_prediction_format_does_not_reveal_values_or_change_count(self):
         a = {"colors": {"kind": "position_diff", "changes": []}}

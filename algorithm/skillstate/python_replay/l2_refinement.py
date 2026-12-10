@@ -134,7 +134,7 @@ def policy_schema(cards):
                           "unresolved": {"type": "array", "items": text}})
 
 
-def scoped_policy_schema(cards):
+def scoped_policy_schema(cards, *, scope_keys=("name", "tool")):
     schema = policy_schema(cards)
     variants = []
     scopes = []
@@ -143,8 +143,8 @@ def scoped_policy_schema(cards):
             scopes.append({"submitted": "*"})
             continue
         scopes.append(event)
-        if "name" in event or "tool" in event:
-            scopes.append({k: v if k in {"name", "tool"} else "*" for k, v in event.items()})
+        if any(key in event for key in scope_keys):
+            scopes.append({k: v if k in scope_keys else "*" for k, v in event.items()})
     for scope in distinct(scopes):
         matching = [c for c in cards if matches(scope, c["event"])]
         props = policy_schema(matching)["properties"]["rules"]["items"]["properties"]
@@ -196,21 +196,25 @@ def override_closure(rules):
 
     def visit(rule_id, path):
         if rule_id in path:
-            raise ValueError("Cyclic rule priority")
+            cycle = (*path[path.index(rule_id):], rule_id)
+            raise ValueError(f"Cyclic rule priority: {' -> '.join(cycle)}. Revise the overrides in this cycle "
+                             "using the evidence. An empty overrides list is allowed.")
         if rule_id not in closure:
             rule = by_id[rule_id]
             lower = set(rule["overrides"])
             for other in rule["overrides"]:
                 if other not in by_id or not overlap(rule["event"], by_id[other]["event"]):
-                    raise ValueError(f"Overrides must reference rules for the same event: "
-                                     f"{rule_id} cannot override {other}. Remove this link or cite "
-                                     "a lower-priority rule for exactly the same event.")
-                lower.update(visit(other, path | {rule_id}))
+                    targets = [rid for rid, obj in by_id.items() if rid != rule_id and overlap(rule['event'], obj['event'])]
+                    cause = "absent from this candidate" if other not in by_id else "for an incompatible event"
+                    raise ValueError(f"Rule {rule_id} cannot override {other} ({cause}). "
+                                     f"Other rule IDs with compatible events: {encode(targets)}. "
+                                     "Only cite a lower-priority rule for the same event when supported by evidence, or use [].")
+                lower.update(visit(other, (*path, rule_id)))
             closure[rule_id] = lower
         return closure[rule_id]
 
     for rule_id in by_id:
-        visit(rule_id, set())
+        visit(rule_id, ())
     return closure
 
 
@@ -233,8 +237,20 @@ def validate_policy(value, cards):
                 rule[field] = list(dict.fromkeys(rule[field]))
         direct = supporting(rule)
         contrast = set(rule.get("contrast_buckets", []))
-        if not direct or not set(direct) <= by_bucket.keys() or not contrast <= by_bucket.keys() or contrast.intersection(direct):
-            raise ValueError("Invalid supporting buckets")
+        issues = []
+        if not direct:
+            issues.append("supporting_buckets is empty")
+        for field, cited_ids in (("supporting_buckets", set(direct)), ("contrast_buckets", contrast)):
+            unknown = sorted(cited_ids - by_bucket.keys())
+            if unknown:
+                issues.append(f"{field} cites unknown IDs {encode(unknown)}")
+        shared = sorted(contrast.intersection(direct))
+        if shared:
+            issues.append(f"both supporting_buckets and contrast_buckets cite {encode(shared)}")
+        if issues:
+            eligible = [c['bucket_id'] for c in cards if matches(rule['event'], c['event'])]
+            raise ValueError(f"Invalid supporting buckets for rule {rule['id']}: {'. '.join(issues)}. "
+                             f"Buckets matching its event: {encode(eligible)}. Keep the citation lists disjoint.")
         cited = [by_bucket[i] for i in direct if matches(rule["event"], by_bucket[i]["event"])]
         if not cited or ("supporting_buckets" in rule and len(cited) != len(direct)):
             eligible = [c["bucket_id"] for c in cards if matches(rule["event"], c["event"])]
@@ -302,12 +318,39 @@ class InvalidCandidate(ValueError):
     """Candidate generation completed but all final validation attempts failed."""
 
 
-def request(factory, folder, prompt, schema, validate, metadata, *, candidate_cards=None):
+def candidate_retry_prompt(prompt, error, rejected_text, cards, model):
+    """Present validation evidence for one attempt, preserving the original training evidence."""
+    try:
+        rejected = json.loads(rejected_text, object_pairs_hook=unique_keys, parse_constant=invalid_constant)
+    except ValueError:
+        rejected = None
+    rule_ids = []
+    if isinstance(rejected, dict) and isinstance(rejected.get("rules"), list):
+        rule_ids = [r["id"] for r in rejected["rules"] if isinstance(r, dict) and isinstance(r.get("id"), str)]
+    feedback = ("\n\nCorrect the previous validation error and return the complete JSON object. " + error +
+                "\nRule IDs in the rejected candidate: " + encode(rule_ids) +
+                "\nBucket IDs in the supplied evidence: " + encode([c["bucket_id"] for c in cards]))
+    def append(text):
+        return [*prompt[:-1], {**prompt[-1], "content": prompt[-1]["content"] + text}]
+
+    if rejected is not None:
+        full = append(feedback + "\nRejected candidate (data):\n" + encode(rejected))
+        reserve = min(4096, model.settings.extraction_tokens)
+        if model.counter(full) + reserve <= model.settings.context_window:
+            return full
+    return append(feedback)
+
+
+def request(factory, folder, prompt, schema, validate, metadata, *, candidate_cards=None, replay_wire_schema=None):
     folder.mkdir(parents=True, exist_ok=True)
     replay = metadata.get("phase") == "verification"
     response_format = {"type": "json_schema", "json_schema": {"name": "result", "schema": schema}}
     if replay:
-        response_format = {"type": "json_object"}
+        if replay_wire_schema is None:
+            response_format = {"type": "json_object"}
+        else:
+            response_format = {"type": "json_schema", "json_schema": {
+                "name": "replay_judgment", "schema": replay_wire_schema}}
         validator = Draft7Validator(schema)
         prompt = [*prompt[:-1], {**prompt[-1], "content":
                   "Return one JSON object conforming to this response schema:\n" + encode(schema) +
@@ -330,23 +373,29 @@ def request(factory, folder, prompt, schema, validate, metadata, *, candidate_ca
         if cached["input_sha256"] != signature and not (
                 candidate_cards and cached["input_sha256"] == signature_for(policy_schema(candidate_cards))):
             raise ValueError("Request changed in existing output")
-        return checked(cached["value"])
+        value = checked(cached["value"])
+        if hasattr(factory, "cache_hit"):
+            factory.cache_hit(metadata["phase"])
+        return value
     feedback = None
+    rejected_text = ""
     for retry in range(3):
         attempt = folder / f"attempt-{1 + len(list(folder.glob('attempt-*')))}"
         attempt.mkdir()
         model = factory(attempt)
         try:
             attempt_prompt = prompt
-            if feedback:
+            if feedback and candidate_cards is not None:
+                attempt_prompt = candidate_retry_prompt(prompt, feedback, rejected_text, candidate_cards, model)
+            elif feedback:
                 attempt_prompt = [*prompt[:-1], {**prompt[-1], "content": prompt[-1]["content"] +
                                   "\n\nCorrect the previous validation error and return the complete JSON object. " + feedback}]
             generation = model.generate(attempt_prompt, model.settings.extraction_tokens, metadata,
                                         response_format=response_format)
             if replay and getattr(generation, "finish", None) == "length":
-                # Some guided decoders continue emitting whitespace until the token limit.
-                # Retry without server-side formatting and validate the same schema locally.
-                response_format = None
+                # Direct verdicts keep their schema on every retry.
+                if replay_wire_schema is None:
+                    response_format = None
                 feedback = ("The previous response reached its output limit. Write compact JSON, "
                             "keep each reason brief, and close the object immediately.")
             raw = generation.skill()
@@ -357,6 +406,8 @@ def request(factory, folder, prompt, schema, validate, metadata, *, candidate_ca
                     feedback = str(exc)
                     if candidate_cards and retry == 2:
                         raise InvalidCandidate(feedback) from exc
+                    if candidate_cards:
+                        rejected_text = raw
                 raise
             dump(saved, {"input_sha256": signature, "value": value})
             return value
@@ -793,7 +844,8 @@ def restore_exact_events(previous, current, cards):
             "restored_events": [json.loads(k) for k in sorted(restored)]}
 
 
-def reflection_payload(inputs, instance, policy, report, cards, model, summary, regressions, instruction=REFLECT):
+def reflection_payload(inputs, instance, policy, report, cards, model, summary, regressions, instruction=REFLECT,
+                       *, family=None):
     lost = {key for change in regressions for key in change["lost_records"]}
     failures = [r for r in report["records"] if r["verdict"] != "support"]
     failures.sort(key=lambda r: (r["record_id"] not in lost, r["verdict"] != "conflict"))
@@ -812,27 +864,68 @@ def reflection_payload(inputs, instance, policy, report, cards, model, summary, 
                "support_regressions": regressions,
                "failures": [], "trajectories": {}, "l1_cards": cards,
                "deferred_record_ids": [r["record_id"] for r in failures]}
+    if family is not None:
+        from ..llm_replay.replay import historical_evidence
+        del payload["trajectories"]
+        payload["event_family"] = family
     for failure in failures:
         trial = json.loads(json.dumps(payload))
-        case = failure["source"]["case"]
-        trial["failures"].append(failure)
-        trial["trajectories"][case] = inputs.induction_messages(instance, case)[-1]["content"]
+        if family is None:
+            case = failure["source"]["case"]
+            trial["trajectories"][case] = inputs.induction_messages(instance, case)[-1]["content"]
+            trial["failures"].append(failure)
+        else:
+            detail = {k: failure[k] for k in ("record_id", "bucket_id", "assessments", "verdict", "reason")}
+            trial["failures"].append({**detail, **historical_evidence(failure)})
         trial["deferred_record_ids"].remove(failure["record_id"])
         if model.counter(messages(inputs.pyramid_context, instruction, trial)) + 4096 <= model.settings.context_window:
             payload = trial
     if failures and not payload["failures"]:
-        raise ValueError("A complete counterexample and its original trajectory exceed the context window")
+        raise ValueError("A complete counterexample exceeds the reflection context window")
     return payload
 
 
+EVENT_PROTOCOL = "event_conditioned_python_v1"
+
+
 def refine(inputs, instance, rows, data, folder, factory, workers, max_reflections=3):
+    cards, evidence, records = prepare(rows, data, instance)
+    return refine_group(inputs, instance, cards, evidence, records, data.get("schema"), folder, factory,
+                        workers, max_reflections)
+
+
+def refine_group(inputs, instance, cards, evidence, records, bucket_schema, folder, factory, workers,
+                 max_reflections, *, family=None):
     if not 0 <= max_reflections <= 3:
         raise ValueError("At most three reflection rounds are supported")
-    cards, evidence, records = prepare(rows, data, instance)
     folder.mkdir(parents=True, exist_ok=True)
-    protocol = "parameterized_rule_replay_v6_json_object"
+    protocol = "parameterized_rule_replay_v6_json_object" if family is None else EVENT_PROTOCOL
     signature = hashlib.sha256(json.dumps([protocol, cards, evidence, records, inputs.pyramid_context, max_reflections],
                                         sort_keys=True).encode()).hexdigest()
+    schema = scoped_policy_schema(cards)
+    validate = lambda value: validate_policy(scope_candidate_priorities(value), cards)
+    proposal, reflection = PROPOSE, REFLECT
+    if bucket_schema in PUBLIC_SCHEMAS:
+        instructions = ("\nUse opening facts and the recorded pre-action state. State paths use zero-based JSON "
+                        "Pointers. Predict supported channels independently. Missing fields are unknown.")
+        if bucket_schema in SEMANTIC_SCHEMAS:
+            instructions += (" Predict the task-level event and effect shared by the bucket. Raw evidence can differ "
+                             "across members. A level_delta lists signed changes in tank order. A permutation lists "
+                             "the zero-based input slot for each output slot.")
+        if bucket_schema == SEMANTIC_SCHEMA:
+            instructions += DELTA_INSTRUCTION
+        proposal = proposal.replace(LEGACY_INVENTORY, instructions)
+        reflection = reflection.replace(LEGACY_INVENTORY, instructions)
+    if family is not None:
+        from ..llm_replay.event_family import digest
+        from ..llm_replay.group_refinement import SCOPE, candidate_validator
+        schema = scoped_policy_schema(cards, scope_keys=("tool", "name", "action", "op"))
+        validate = candidate_validator(family, cards, schema)
+        proposal += "\n" + SCOPE
+        reflection = reflection.replace("original public trajectories and all L1 cards",
+                                        "action-local evidence and this event family's L1 cards") + "\n" + SCOPE
+        signature = digest([signature, family, bucket_schema, proposal, STATE_EVIDENCE, reflection, REPLAY,
+                            schema, vars(factory(folder / "count").settings)])
     manifest = folder / "refinement.json"
     if manifest.exists() and json.loads(manifest.read_bytes())["input_sha256"] != signature:
         raise ValueError("Use a fresh output directory for changed refinement inputs")
@@ -841,20 +934,6 @@ def refine(inputs, instance, rows, data, folder, factory, workers, max_reflectio
     dump(manifest, {"input_sha256": signature, "verification_protocol": protocol, "max_reflections": max_reflections,
                     "proposal_evidence_format": "unique_pre_action_states_with_l1_skills_v2",
                     "record_count": len(records), "selection": ["support descending", "conflict ascending", "round ascending"]})
-    schema = scoped_policy_schema(cards)
-    validate = lambda value: validate_policy(scope_candidate_priorities(value), cards)
-    proposal, reflection = PROPOSE, REFLECT
-    if data.get("schema") in PUBLIC_SCHEMAS:
-        instructions = ("\nUse opening facts and the recorded pre-action state. State paths use zero-based JSON "
-                        "Pointers. Predict supported channels independently. Missing fields are unknown.")
-        if data.get("schema") in SEMANTIC_SCHEMAS:
-            instructions += (" Predict the task-level event and effect shared by the bucket. Raw evidence can differ "
-                             "across members. A level_delta lists signed changes in tank order. A permutation lists "
-                             "the zero-based input slot for each output slot.")
-        if data.get("schema") == SEMANTIC_SCHEMA:
-            instructions += DELTA_INSTRUCTION
-        proposal = proposal.replace(LEGACY_INVENTORY, instructions)
-        reflection = reflection.replace(LEGACY_INVENTORY, instructions)
     prompt = messages(inputs.pyramid_context, proposal + "\n\n" + STATE_EVIDENCE, evidence, compact=True)
     candidates = []
     stopped = {}
@@ -874,7 +953,7 @@ def refine(inputs, instance, rows, data, folder, factory, workers, max_reflectio
         report = verify(inputs.pyramid_context, policy, records, factory, current / "replay", instance, workers)
         dump(current / "verification.json", report)
         summary = verification_by_event(report)
-        checked_policy = verified_policy(policy, summary)
+        checked_policy = verified_policy(policy, summary) if family is None else policy
         candidate = {"round": round_id, **report["counts"], "policy": checked_policy, "report": report}
         regressions = support_regressions(candidates[-1], candidate) if candidates else []
         candidate["regressions"] = regressions
@@ -884,18 +963,20 @@ def refine(inputs, instance, rows, data, folder, factory, workers, max_reflectio
         if report["counts"]["support"] == len(records) or round_id == max_reflections:
             break
         payload = reflection_payload(inputs, instance, checked_policy, report, cards, factory(current / "count"),
-                                     summary, regressions, reflection)
+                                     summary, regressions, reflection, family=family)
+        if family is not None:
+            dump(current / "reflection-input.json", payload)
         prompt = messages(inputs.pyramid_context, reflection, payload)
     alternatives = []
     for previous, candidate in zip(candidates, candidates[1:]):
-        if candidate["regressions"]:
+        if family is None and candidate["regressions"]:
             repaired = restore_exact_events(previous, candidate, cards)
             if repaired:
                 repaired["regressions"] = support_regressions(previous, repaired)
                 alternatives.append(repaired)
     options = candidates + alternatives
     best = max(options, key=lambda c: (c["support"], -c["conflict"], -c["round"]))
-    if "restored_events" in best:
+    if family is not None or "restored_events" in best:
         dump(folder / "selected-verification.json", best["report"])
         dump(folder / "selected-policy.json", best["policy"])
     dump(folder / "selection.json", {**stopped, "selected_round": best["round"], "records": len(records),
@@ -904,5 +985,7 @@ def refine(inputs, instance, rows, data, folder, factory, workers, max_reflectio
          "candidates": [{k: v for k, v in c.items() if k not in {"policy", "report", "regressions"}} for c in options]})
     target = folder / "SKILL.md"
     temporary = target.with_suffix(".tmp")
-    temporary.write_text(render(best["policy"]), encoding="utf-8")
+    heading = "" if family is None else f"# Event family `{family}`\n\n"
+    temporary.write_text(heading + render(best["policy"]), encoding="utf-8")
     temporary.replace(target)
+    return best

@@ -16,7 +16,7 @@ The judge returns, for example,
 * **unknown** covers events outside the rule's scope, false or undecidable
   conditions, and insufficient evidence about the predicted outcome.
 
-Each round checks every rule against every record, including actions in other
+The global baseline checks every rule against every record, including actions in other
 buckets. With R rules and N actions, a fresh round makes R × N judge calls
 before retries. Each pair is independent of competing rules and priorities.
 Python validates the ID, verdict and nonblank reason, records the response, and
@@ -63,4 +63,56 @@ on **all** records. `selection.json` identifies the selected candidate and
 
 ```sh
 python -m unittest algorithm.skillstate.llm_replay.test_replay
+```
+
+## Event-conditioned L2 library
+
+`algorithm.skillstate.llm_replay.synthesize_event_l2` uses the same bucket and L1
+formats as the global entry point. From the repository root in the installed
+benchmark environment, run GB01 with an existing Qwen3-8B vLLM service. Set
+`L1_ROOT` to the directory containing `GB01/skills.json`.
+
+```sh
+python -m algorithm.skillstate.llm_replay.synthesize_event_l2 GB01 \
+  --family multi_select --buckets runs/replay-inputs/multi_select/GB-buckets.json \
+  --l1-root "$L1_ROOT" --gpu 3 --port 19213 --workers 2 --output runs/event-l2-gb01
+```
+
+Omit `--l1-root` to generate L1 cards. The input cases must belong to the
+published training split. Each proposal sees the group's L1 texts and all its
+pre-action state, event, and effect triples, with multiplicities. Semantic
+buckets group by the task event and retain the concrete actions. Each rule is
+judged against every action in its group. Reflections receive action-local
+failure evidence and changes in support for each rule and record. Set
+`--max-reflections 0` for one proposal and its replay, or use the default of three
+reflections. The highest record support wins, followed by fewest conflicts and
+earliest round. Each family exports one complete model candidate, including its
+own unresolved items.
+
+The instance manifest lists group membership and each selected candidate's
+`round-N/candidate/result.json`. Each group also contains `selected-policy.json`,
+`selected-verification.json`, `SKILL.md` and `cost.json`. Costs report cumulative
+API attempts, reported token usage, logical replay pairs, and cache hits in the
+current invocation. Resume with identical inputs and an identical model
+configuration using the same output directory. Give the global baseline a
+separate output directory.
+
+The packager concatenates the selected family skills in stable key order. Pass
+the resulting file directly to the shared evaluator. GB01 uses the default
+interactive protocol. Set `SOLVER_URL` and `SOLVER_MODEL` for the test model.
+
+```sh
+LIB=runs/event-l2-gb01/L2/multi_select/GB01
+python -m skill_experiments eval multi_select GB01 skill_state \
+  --skill-file "$LIB/SKILL_LIBRARY.md" --base-url "$SOLVER_URL" \
+  --model "$SOLVER_MODEL" --out runs/eval-gb01-event-l2
+```
+
+For the L1 control use `$LIB/L1_LIBRARY.md`, and for the global control use the
+original global `SKILL.md`, each with method `skill_state` and a separate `--out`.
+For the no-skill control use method `direct` and omit `--skill-file`. Keep the
+solver, action budget, and test cases identical across runs.
+
+```sh
+python -m unittest algorithm.skillstate.llm_replay.test_event_l2 algorithm.skillstate.llm_replay.test_replay
 ```

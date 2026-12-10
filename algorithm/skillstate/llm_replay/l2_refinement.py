@@ -77,12 +77,39 @@ def reflection_payload(inputs, instance, policy, report, cards, model, summary, 
 
 
 def refine(inputs, instance, rows, data, folder, factory, workers, max_reflections=3):
+    cards, evidence, records = baseline.prepare(rows, data, instance)
+    return refine_group(inputs, instance, cards, evidence, records, data.get("schema"), folder,
+                        factory, workers, max_reflections)
+
+
+def refine_group(inputs, instance, cards, evidence, records, bucket_schema, folder, factory, workers,
+                 max_reflections, *, family=None):
+    schema = (baseline.scoped_policy_schema(cards) if family is None else
+              baseline.scoped_policy_schema(cards, scope_keys=("tool", "name", "action", "op")))
+    validate = lambda value: baseline.validate_policy(baseline.scope_candidate_priorities(value), cards)
+    proposal, reflection = baseline.PROPOSE, REFLECT
+    if bucket_schema in PUBLIC_SCHEMAS:
+        instructions = ("\nUse opening facts and the recorded pre-action state. State paths use zero-based JSON "
+                        "Pointers. Predict supported channels independently. Missing fields are unknown.")
+        if bucket_schema in SEMANTIC_SCHEMAS:
+            instructions += (" Predict the task-level event and effect shared by the bucket. Raw evidence can differ "
+                             "across members. A level_delta lists signed changes in tank order. A permutation lists "
+                             "the zero-based input slot for each output slot.")
+        if bucket_schema == SEMANTIC_SCHEMA:
+            instructions += DELTA_INSTRUCTION
+        proposal = proposal.replace(baseline.LEGACY_INVENTORY, instructions)
+        reflection = reflection.replace(baseline.LEGACY_INVENTORY, instructions)
     if not 0 <= max_reflections <= 3:
         raise ValueError("At most three reflection rounds are supported")
-    cards, evidence, records = baseline.prepare(rows, data, instance)
     folder.mkdir(parents=True, exist_ok=True)
-    signature = hashlib.sha256(json.dumps([PROTOCOL, JUDGE, REFLECT, data.get("schema"), cards, evidence, records, inputs.pyramid_context, max_reflections],
+    signature = hashlib.sha256(json.dumps([PROTOCOL, JUDGE, REFLECT, bucket_schema, cards, evidence, records, inputs.pyramid_context, max_reflections],
                                         sort_keys=True).encode()).hexdigest()
+    if family is not None:
+        from . import group_refinement as grouped
+        proposal += "\n" + grouped.SCOPE
+        reflection = reflection.replace(" and the original public evidence", " and the action-local evidence") + "\n" + grouped.SCOPE
+        validate = grouped.candidate_validator(family, cards, schema)
+        signature = grouped.signature(signature, family, proposal, reflection, schema, factory, folder)
     manifest = folder / "refinement.json"
     if manifest.exists() and json.loads(manifest.read_bytes())["input_sha256"] != signature:
         raise ValueError("Use a fresh output directory for changed refinement inputs")
@@ -91,21 +118,8 @@ def refine(inputs, instance, rows, data, folder, factory, workers, max_reflectio
     dump(manifest, {"input_sha256": signature, "verification_protocol": PROTOCOL, "max_reflections": max_reflections,
                     "proposal_evidence_format": "unique_pre_action_states_with_l1_skills_v2",
                     "record_count": len(records), "selection": ["support descending", "conflict ascending", "round ascending"]})
-    schema = baseline.scoped_policy_schema(cards)
-    validate = lambda value: baseline.validate_policy(baseline.scope_candidate_priorities(value), cards)
-    proposal, reflection = baseline.PROPOSE, REFLECT
-    if data.get("schema") in PUBLIC_SCHEMAS:
-        instructions = ("\nUse opening facts and the recorded pre-action state. State paths use zero-based JSON "
-                        "Pointers. Predict supported channels independently. Missing fields are unknown.")
-        if data.get("schema") in SEMANTIC_SCHEMAS:
-            instructions += (" Predict the task-level event and effect shared by the bucket. Raw evidence can differ "
-                             "across members. A level_delta lists signed changes in tank order. A permutation lists "
-                             "the zero-based input slot for each output slot.")
-        if data.get("schema") == SEMANTIC_SCHEMA:
-            instructions += DELTA_INSTRUCTION
-        proposal = proposal.replace(baseline.LEGACY_INVENTORY, instructions)
-        reflection = reflection.replace(baseline.LEGACY_INVENTORY, instructions)
     prompt = baseline.messages(inputs.pyramid_context, proposal + "\n\n" + baseline.STATE_EVIDENCE, evidence, compact=True)
+    regression_check = support_regressions if family is None else grouped.pair_regressions
     candidates = []
     stopped = {}
     for round_id in range(max_reflections + 1):
@@ -124,28 +138,34 @@ def refine(inputs, instance, rows, data, folder, factory, workers, max_reflectio
         report = verify(inputs.pyramid_context, policy, records, factory, current / "replay", instance, workers)
         dump(current / "verification.json", report)
         summary = baseline.verification_by_event(report)
-        checked_policy = baseline.verified_policy(policy, summary)
+        checked_policy = baseline.verified_policy(policy, summary) if family is None else policy
         candidate = {"round": round_id, **report["counts"], "policy": checked_policy, "report": report}
-        regressions = support_regressions(candidates[-1], candidate) if candidates else []
+        regressions = regression_check(candidates[-1], candidate) if candidates else []
         candidate["regressions"] = regressions
         dump(current / "support-regressions.json", regressions)
         candidates.append(candidate)
         print(instance, "round", round_id, report["counts"], flush=True)
         if report["counts"]["support"] == len(records) or round_id == max_reflections:
             break
-        payload = reflection_payload(inputs, instance, checked_policy, report, cards, factory(current / "count"),
-                                     summary, regressions, reflection)
+        model = factory(current / "count")
+        if family is None:
+            payload = reflection_payload(inputs, instance, checked_policy, report, cards, model,
+                                         summary, regressions, reflection)
+        else:
+            payload = grouped.reflection_evidence(inputs.pyramid_context, checked_policy, report, cards,
+                                                   model, summary, regressions, reflection, family)
+            dump(current / "reflection-input.json", payload)
         prompt = baseline.messages(inputs.pyramid_context, reflection, payload)
     alternatives = []
     for previous, candidate in zip(candidates, candidates[1:]):
-        if candidate["regressions"]:
+        if family is None and candidate["regressions"]:
             repaired = restore_exact_events(previous, candidate, cards, records)
             if repaired:
                 repaired["regressions"] = support_regressions(previous, repaired)
                 alternatives.append(repaired)
     options = candidates + alternatives
     best = max(options, key=lambda c: (c["support"], -c["conflict"], -c["round"]))
-    if "restored_events" in best:
+    if family is not None or "restored_events" in best:
         dump(folder / "selected-verification.json", best["report"])
         dump(folder / "selected-policy.json", best["policy"])
     dump(folder / "selection.json", {**stopped, "selected_round": best["round"], "records": len(records),
@@ -154,5 +174,7 @@ def refine(inputs, instance, rows, data, folder, factory, workers, max_reflectio
          "candidates": [{k: v for k, v in c.items() if k not in {"policy", "report", "regressions"}} for c in options]})
     target = folder / "SKILL.md"
     temporary = target.with_suffix(".tmp")
-    temporary.write_text(baseline.render(best["policy"]), encoding="utf-8")
+    heading = "" if family is None else f"# Event family `{family}`\n\n"
+    temporary.write_text(heading + baseline.render(best["policy"]), encoding="utf-8")
     temporary.replace(target)
+    return best

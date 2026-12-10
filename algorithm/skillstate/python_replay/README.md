@@ -58,6 +58,32 @@ The early P/W/MX/GB batches used the legacy implementation at
 or its standalone equivalent. Use that revision and the original frozen bucket
 inputs and prompts to reproduce those historical runs exactly.
 
+## Event-conditioned L2 library
+
+Use the event-library entry point to generate or reuse L1 bucket cards and
+refine one L2 policy per event family. Each proposal receives the group's L1
+cards and training records. During replay the model checks the pre-action
+conditions of event-matched rules together for each record. Python applies
+explicit priorities and scores the effective predictions against observed
+effects. Reflection uses that record-level verdict and action-local evidence.
+
+```sh
+python -m algorithm.skillstate.python_replay.synthesize_event_l2 GB01 \
+  --family multi_select --gpu 3 --port 19213 --workers 16 \
+  --buckets runs/python-replay-inputs/multi_select/GB-buckets.json \
+  --output runs/python-event-l2-gb01
+```
+
+Pass `--l1-root PATH` to reuse `PATH/GB01/skills.json`. Each family exports
+one complete model candidate, ranked by record support, then fewest conflicts,
+then earliest round. Under `L2/<family>/<instance>/`, `L1_LIBRARY.md` contains
+the original cards and `SKILL_LIBRARY.md` concatenates the selected L2 policies.
+The manifest identifies the source candidate and the `event_conditioned_python_v1`
+protocol. Use a separate output directory for each replay protocol. Group cost
+reports count event-matched rule assessments in `logical_pairs`. A single
+verification request can assess several rules. The hierarchy currently ends
+at the L2 library.
+
 ## Regression tests
 
 ```sh

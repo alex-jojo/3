@@ -9,11 +9,7 @@ from ..python_replay.synthesize_skills import MODEL, model_factory
 from ..python_replay.task_effects import PUBLIC_SCHEMAS
 
 
-def run_instance(inputs, instance, args, factory):
-    from .l2_refinement import refine
-    from ..python_replay.effect_buckets import for_family
-    data = for_family(json.loads(args.buckets.read_bytes()), inputs.family)
-    scope = inputs.family if data.get("schema") in PUBLIC_SCHEMAS else ""
+def load_l1(inputs, instance, args, factory, scope):
     l1_root = args.l1_root or args.output / "L1" / scope
     if args.l1_root is None:
         for retry in range(3):
@@ -24,14 +20,22 @@ def run_instance(inputs, instance, args, factory):
                 if retry == 2 or not str(exc).startswith("Some buckets are incomplete"):
                     raise
                 print(instance, "retrying incomplete L1 buckets", flush=True)
-    rows = json.loads((l1_root / instance / "skills.json").read_bytes())
+    return json.loads((l1_root / instance / "skills.json").read_bytes())
+
+
+def run_instance(inputs, instance, args, factory):
+    from .l2_refinement import refine
+    from ..python_replay.effect_buckets import for_family
+    data = for_family(json.loads(args.buckets.read_bytes()), inputs.family)
+    scope = inputs.family if data.get("schema") in PUBLIC_SCHEMAS else ""
+    rows = load_l1(inputs, instance, args, factory, scope)
     folder = args.output / "L2" / scope / instance
     refine(inputs, instance, rows, data, folder,
            factory, args.workers, args.max_reflections)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(*, runner=run_instance, description=__doc__):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("instances", nargs="+")
     parser.add_argument("--family", help="Disambiguate benchmark instance IDs")
     parser.add_argument("--gpu", type=int, required=True)
@@ -48,7 +52,8 @@ def main():
     for iid in args.instances:
         if args.family and iid in families and families[iid] != args.family:
             parser.error(f"{iid} belongs to {families[iid]} in the supplied buckets")
-    factory = model_factory(args.gpu, args.port)
+    from .replay_pool import replay_factory
+    factory = replay_factory(args.gpu, args.port, model_factory, MODEL)
     args.output.mkdir(parents=True, exist_ok=True)
     results = {}
     for instance in args.instances:
@@ -56,7 +61,7 @@ def main():
         try:
             family, _ = resolve(instance, args.family or families.get(instance))
             inputs = FamilyInputs(family, instance)
-            run_instance(inputs, instance, args, factory)
+            runner(inputs, instance, args, factory)
             results[instance] = {"status": "completed"}
         except Exception as exc:
             print(instance, repr(exc), flush=True)

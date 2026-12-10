@@ -1,0 +1,98 @@
+"""Partition a prepared instance by action scope and build its proposal evidence."""
+import hashlib
+import json
+import re
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+
+from ..python_replay import l2_refinement as baseline
+
+
+def canonical(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def digest(value):
+    return hashlib.sha256(canonical(value).encode()).hexdigest()
+
+
+def event_family(event):
+    """Use an explicit operation identifier. Ambiguous wrappers stay exact."""
+    def named(obj, key):
+        return isinstance(obj.get(key), str) and obj[key].strip() and obj[key] != "*"
+
+    if isinstance(event, dict):
+        for key in ("tool", "name"):
+            if named(event, key):
+                return f"{key}:{event[key]}"
+        if set(event) == {"submitted"}:
+            return "submitted:*"
+        for key in ("action", "op"):
+            if named(event, key):
+                return f"{key}:{event[key]}"
+            inner = event.get(key)
+            if isinstance(inner, dict):
+                for selector in ("tool", "name"):
+                    if named(inner, selector):
+                        return f"{key}.{selector}:{inner[selector]}"
+                break
+    return "exact:" + canonical(event)
+
+
+@dataclass
+class Group:
+    key: str
+    cards: list = field(default_factory=list)
+    records: list = field(default_factory=list)
+
+    @property
+    def directory(self):
+        prefix = re.sub(r"[^a-z0-9]+", "-", self.key.lower()).strip("-")[:48] or "event"
+        return f"{prefix}-{digest(self.key)[:12]}"
+
+
+def partition(cards, records):
+    groups, owners, seen = {}, {}, set()
+    for card in cards:
+        bid = card["bucket_id"]
+        if bid in owners:
+            raise ValueError(f"Duplicate L1 card {bid}")
+        key = event_family(card["event"])
+        group = groups.setdefault(key, Group(key))
+        group.cards.append(card)
+        owners[bid] = group
+    counts = Counter()
+    for row in records:
+        rid, bid = row["record_id"], row["bucket_id"]
+        if rid in seen or bid not in owners:
+            raise ValueError(f"Duplicate or unassigned record {rid}")
+        seen.add(rid)
+        group = owners[bid]
+        if event_family(baseline.replay_event(row)) != group.key:
+            raise ValueError(f"Record {rid} disagrees with the event family of {bid}")
+        group.records.append(row)
+        counts[bid] += 1
+    if not cards or any(not counts[c['bucket_id']] or counts[c['bucket_id']] != c['n'] for c in cards):
+        raise ValueError("Record multiplicities differ from the L1 cards")
+    return [groups[k] for k in sorted(groups)]
+
+
+def group_evidence(group):
+    """Retain concrete parameters even when a semantic bucket normalizes the action."""
+    evidence = baseline.proposal_evidence(group.cards, group.records)
+    # proposal_evidence numbers distinct conditions by first occurrence.
+    state_ids = {}
+    event_ids, events = {}, {}
+    concrete = defaultdict(Counter)
+    for row in group.records:
+        state = state_ids.setdefault(baseline.encode(row['condition']), f'S{len(state_ids) + 1}')
+        event = row['source']['event']
+        if event != baseline.replay_event(row):
+            eid = event_ids.setdefault(canonical(event), f'E{len(events) + 1}')
+            events[eid] = event
+            concrete[row['bucket_id']][state, eid] += 1
+    for bucket in evidence['buckets']:
+        members = concrete[bucket['bucket_id']]
+        if members:
+            bucket['concrete_event_counts'] = [[s, e, n] for (s, e), n in members.items()]
+    return {**evidence, 'event_family': group.key, 'concrete_events': events}

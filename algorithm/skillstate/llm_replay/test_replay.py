@@ -125,6 +125,32 @@ class ReplayTests(unittest.TestCase):
             self.assertIn("**R1**", (folder / "SKILL.md").read_text())
             run_instance(inputs, "GB01", args, lambda _: Model(self.fail))
 
+    def test_direct_verdict_schema_survives_truncation_and_empty_json(self):
+        formats = []
+        replies = iter([("length", ""), ("stop", "{}"), ("stop", json.dumps(answer("R1", "support")))])
+
+        class Judge:
+            settings = Model.settings
+
+            def generate(self, prompt, budget, metadata, *, response_format):
+                formats.append(response_format)
+                finish, text = next(replies)
+                return SimpleNamespace(finish=finish, skill=lambda: text)
+
+        record = {"record_id": "H1", "source": {"case": "H1", "event": {}}, "condition": {}, "effect": {}}
+        with tempfile.TemporaryDirectory() as temp:
+            report = verify("", {"rules": [rule("R1")]}, [record], lambda _: Judge(), Path(temp), "GB01", 1)
+            self.assertEqual(report["counts"]["support"], 1)
+        self.assertEqual(len(formats), 3)
+        for fmt in formats:
+            self.assertEqual(fmt["type"], "json_schema")
+            schema = fmt["json_schema"]["schema"]
+            self.assertEqual(set(schema["required"]), {"rule_id", "verdict", "reason"})
+            self.assertFalse(schema["additionalProperties"])
+            self.assertEqual(schema["properties"]["rule_id"], {"const": "R1"})
+            self.assertEqual(set(schema["properties"]["verdict"]["enum"]), {"support", "conflict", "unknown"})
+            self.assertEqual(schema["properties"]["reason"], {"type": "string", "minLength": 1})
+
     def test_invalid_answers_fail_without_counting_unknown(self):
         record = {"record_id": "H1", "source": {"case": "H1", "event": {}}, "condition": {}, "effect": {}}
         for bad in (answer("other", "support"), answer("R1", "yes"), {**answer("R1", "unknown"), "reason": " "}):

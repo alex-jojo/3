@@ -65,7 +65,12 @@ def verify(context, policy, records, factory, folder, instance, workers):
         path = folder / hashlib.sha256(key).hexdigest()
         metadata = {"phase": "verification", "endpoint": "extraction", "instance": instance,
                     "case": record["source"]["case"], "record_id": record["record_id"], "rule_id": rid}
-        answer = request(factory, path, messages(context, JUDGE, payload), schema, lambda x: x, metadata)
+        # Use a decoder-compatible string constraint. The original schema still validates
+        # non-whitespace reasons locally and identifies compatible saved judgments.
+        wire_properties = {**schema["properties"], "reason": {"type": "string", "minLength": 1}}
+        wire_schema = {**schema, "properties": wire_properties}
+        answer = request(factory, path, messages(context, JUDGE, payload), schema, lambda x: x, metadata,
+                         replay_wire_schema=wire_schema)
         return record["record_id"], answer
 
     assessments = {r["record_id"]: [] for r in records}
