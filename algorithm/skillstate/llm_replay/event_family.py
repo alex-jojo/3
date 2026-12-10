@@ -6,6 +6,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
 from ..python_replay import l2_refinement as baseline
+from ..python_replay.task_effects import bind_ol_fields
 
 
 def canonical(value):
@@ -91,7 +92,9 @@ def group_evidence(group):
             eid = event_ids.setdefault(canonical(event), f'E{len(events) + 1}')
             events[eid] = event
             concrete[row['bucket_id']][state, eid] += 1
-    for bucket in evidence['buckets']:
+    for bucket, card in zip(evidence['buckets'], group.cards, strict=True):
+        if 'evidence_scope' in card:
+            bucket['evidence_scope'] = card['evidence_scope']
         members = concrete[bucket['bucket_id']]
         if members:
             bucket['concrete_event_counts'] = [[s, e, n] for (s, e), n in members.items()]
@@ -99,14 +102,23 @@ def group_evidence(group):
 
 
 def rule_action(record):
-    """Bind a dependency call's current-order argument using the pre-action evidence."""
+    """Bind arguments copied from the current work order using only pre-action facts."""
     source = record['source']
     event = source['event']
+    args = event.get('arguments') if isinstance(event, dict) else None
+    if not isinstance(args, dict):
+        return event
+    if (source.get('family') in (None, 'multi_select') and source.get('instance', '')[:-2] == 'OL'
+            and event.get('tool') == 'write_section' and isinstance(args.get('fields'), dict)):
+        condition = record['condition']
+        opening = condition.get('opening', condition)
+        reference = opening.get('work_order', opening).get('reference', {})
+        fields = bind_ol_fields(args['fields'], reference)
+        return {**event, 'arguments': {**args, 'fields': fields}}
     if source.get('family') != 'dependency':
         return event
     order = record['condition'].get('opening', {}).get('initial', {}).get('work_order_id')
-    args = event.get('arguments')
-    if isinstance(order, str) and order and isinstance(args, dict) and args.get('work_order_id') == order:
+    if isinstance(order, str) and order and args.get('work_order_id') == order:
         return {**event, 'arguments': {**args, 'work_order_id': {'from': 'opening.initial.work_order_id'}}}
     return event
 
@@ -120,6 +132,14 @@ def partition_actions(cards, records):
             key = 'exact:' + canonical(rule_action(row))
             groups.setdefault(key, Group(key)).records.append(row)
     for group in groups.values():
-        counts = Counter(r['bucket_id'] for r in group.records)
-        group.cards = [{**cards_by_id[bid], 'n': n} for bid, n in counts.items()]
+        members = defaultdict(list)
+        for row in group.records:
+            members[row['bucket_id']].append(row['record_id'])
+        for bid, record_ids in members.items():
+            card = cards_by_id[bid]
+            if len(record_ids) != card['n']:
+                scope = {'source_card_count': card['n'], 'group_count': len(record_ids),
+                         'group_record_ids': record_ids}
+                card = {**card, 'n': len(record_ids), 'evidence_scope': scope}
+            group.cards.append(card)
     return [groups[k] for k in sorted(groups)]

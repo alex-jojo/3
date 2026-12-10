@@ -9,7 +9,7 @@ from ..python_replay import l2_refinement as baseline
 from .event_family import digest, event_family
 from .replay import historical_evidence
 
-VERSION = 'event_conditioned_llm_v8_concrete_action_branches'
+VERSION = 'event_conditioned_llm_v8_reference_bound_actions'
 OVERRIDE_INSTRUCTIONS = """Default each rule's overrides to []. Add another rule's ID only if both rules can
 apply to the same concrete action (including its arguments) in the same pre-action state,
 their predictions compete, and the observations support using this rule's prediction.

@@ -30,6 +30,8 @@ or multiple conditions hold, return applies=unknown and branch=null. In both cas
 return effect=unknown. Branch order conveys no priority."""
 
 PROTOCOL = 'concrete_action_branch_triple_v8'
+OL_BINDING = ('In write_section, {"reference": "field"} means copy the value of that field '
+              'from the current work order reference. All other field values are literal.')
 
 
 def policy_schema(event, cards):
@@ -97,11 +99,22 @@ def operational_policy(selected, candidates):
     return {'rules': [{**rule, 'branches': kept}], 'unresolved': notes}, withheld
 
 
-def render(policy):
+def render(policy, cards=()):
     rule, = policy['rules']
     lines = ['## Action ' + encode(rule['event']), '']
+    event = rule['event']
+    args = event.get('arguments') if isinstance(event, dict) and event.get('tool') == 'write_section' else None
+    fields = args.get('fields') if isinstance(args, dict) else None
+    if isinstance(fields, dict) and any(v == {'reference': k} for k, v in fields.items()):
+        lines.extend([OL_BINDING, ''])
+    citations = {}
+    for card in cards:
+        if scope := card.get('evidence_scope'):
+            bid = card['bucket_id']
+            citations[bid] = f"{bid} ({scope['group_count']} of {scope['source_card_count']} card records in this action)"
     for b in rule['branches']:
-        lines.append(f"- When {b['when']}, {b['effect']} (evidence: {', '.join(b['supporting_buckets'])})")
+        evidence = ', '.join(citations.get(bid, bid) for bid in b['supporting_buckets'])
+        lines.append(f"- When {b['when']}, {b['effect']} (evidence: {evidence})")
     lines.append('\nThe effect is unknown when no single branch applies.')
     if policy['unresolved']:
         lines.extend(['', '### Unresolved', '', *('- ' + note for note in policy['unresolved'])])

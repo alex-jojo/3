@@ -102,7 +102,12 @@ pre-action state, event, and effect triples, with multiplicities. When an L1
 bucket normalizes several concrete actions, each action receives the records
 for its own arguments. For dependency tasks, a call addressed to the current work
 order uses a reference to `opening.initial.work_order_id` in the rule. Replay keeps
-each recorded call and its original order ID. Other arguments remain literal.
+each recorded call and its original order ID. For OL `write_section`, a field
+copied from the current work order uses `{"reference": "field"}` in the rule.
+The section, field names and mismatched values remain literal. Replay verifies
+each original call with its recorded values. When a group uses only part of an L1
+card, its proposal and reflection include the source and group counts and the
+group's record IDs. Solver-facing citations report the group's share of that card.
 Every candidate contains exactly one rule for that action.
 Its branches contain a pre-action condition, a predicted effect and supporting
 bucket IDs. For classification each observed label submission is an action.

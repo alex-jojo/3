@@ -66,6 +66,11 @@ def dependency(row, name):
     return result
 
 
+def bind_ol_fields(fields, reference):
+    return {k: {"reference": k} if k in reference and reference[k] == v else v
+            for k, v in fields.items()}
+
+
 def task_arguments(row, prefix, args):
     args = dict(args)
     opening = row["condition"]["opening"]
@@ -85,8 +90,7 @@ def task_arguments(row, prefix, args):
             args["report"] = {**args["report"], "checks": sorted(checks, key=canonical)}
     elif prefix == "OL" and isinstance(args.get("fields"), dict):
         reference = opening.get("work_order", {}).get("reference", {})
-        args["fields"] = {k: {"reference": k} if k in reference and reference[k] == v else v
-                          for k, v in args["fields"].items()}
+        args["fields"] = bind_ol_fields(args["fields"], reference)
     return args
 
 

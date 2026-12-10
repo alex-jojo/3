@@ -104,10 +104,18 @@ def refine_group(inputs, instance, cards, evidence, records, bucket_schema, fold
         proposal = action_rules.PROPOSE + baseline.LEGACY_INVENTORY
         reflection = action_rules.REFLECT + baseline.LEGACY_INVENTORY
         if event != records[0]["source"]["event"]:
-            binding = ("\nUse the current work order's ID for work_order_id in every call. "
-                       "Training order IDs identify examples. Describe branch conditions using task facts.")
+            if records[0]["source"].get("family") == "dependency":
+                binding = ("\nUse the current work order's ID for work_order_id in every call. "
+                           "Training order IDs identify examples. Describe branch conditions using task facts.")
+            else:
+                binding = "\n" + action_rules.OL_BINDING
             proposal += binding
             reflection += binding
+        if any('evidence_scope' in card for card in cards):
+            scope = ("\nFor a card with evidence_scope, its text summarizes source_card_count records. "
+                     "Only group_record_ids are replayed for this action. Use those records for group-level claims.")
+            proposal += scope
+            reflection += scope
         protocol, judge = action_rules.PROTOCOL, FILTERED_JUDGE + "\n" + action_rules.JUDGE
     outcomes = evidence.get("case_outcomes", [])
     if outcomes:
@@ -203,7 +211,7 @@ def refine_group(inputs, instance, cards, evidence, records, bucket_schema, fold
          "candidates": [{k: v for k, v in c.items() if k not in {"policy", "report", "regressions"}} for c in options]})
     target = folder / "SKILL.md"
     temporary = target.with_suffix(".tmp")
-    text = baseline.render(published) if family is None else action_rules.render(published)
+    text = baseline.render(published) if family is None else action_rules.render(published, cards)
     temporary.write_text(text, encoding="utf-8")
     temporary.replace(target)
     return {**best, "operational_policy": published} if family is not None else best

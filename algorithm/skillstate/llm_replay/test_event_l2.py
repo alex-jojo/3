@@ -315,6 +315,42 @@ class FamilyTests(unittest.TestCase):
             self.assertEqual(result['policy']['rules'][0]['event'], event)
             self.assertCountEqual(judged, ['first', 'second'])
 
+    def test_ol_field_binding_preserves_raw_replay_and_literal_errors(self):
+        steps = []
+        for case, reference, written, section in [
+                ('first', 'Ann', 'Ann', 'b'), ('second', 'Ben', 'Ben', 'b'),
+                ('wrong', 'Ben', 'Ann', 'b'), ('missing', None, 'Ann', 'b'),
+                ('other-section', 'Ann', 'Ann', 'c')]:
+            fields = {} if reference is None else {'contact': reference}
+            event = {'tool': 'write_section', 'arguments': {'section': section,
+                                                            'fields': {'contact': written, 'note': 'fixed'}}}
+            steps.extend(extract_steps('multi_select', 'OL01', case, {
+                'work_order': {'reference': fields}, 'step/1': {'action': event, 'reward': 1}}))
+        data = make_buckets(steps)
+        cards, _, records = baseline.prepare(
+            [dict(bucket=b, skill='Writing evidence') for b in build_tasks(data, 'OL01')], data, 'OL01')
+        groups = partition_actions(cards, records)
+        self.assertCountEqual([{r['source']['case'] for r in g.records} for g in groups],
+                              [{'first', 'second'}, {'wrong', 'missing'}, {'other-section'}])
+        shared, = [g for g in groups if any(r['source']['case'] == 'first' for r in g.records)]
+        judged = []
+
+        def reply(payload, meta):
+            if meta['phase'] == 'verification':
+                self.assertEqual(payload['rule']['event'], payload['record']['event'])
+                judged.append(payload['record']['event']['arguments']['fields']['contact'])
+                return {**finding(payload, 'support'), 'branch': 1}
+            self.assertEqual(payload['action']['arguments'], {'section': 'b', 'fields': {
+                'contact': {'reference': 'contact'}, 'note': 'fixed'}})
+            return {'rules': [action_rule(payload)], 'unresolved': []}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            refine_group(SimpleNamespace(pyramid_context='Public writing task'), 'OL01',
+                         shared.cards, group_evidence(shared), shared.records, data['schema'], Path(tmp),
+                         lambda _: Model(reply), 1, 0, family=shared.key)
+            self.assertIn(action_rules.OL_BINDING, (Path(tmp) / 'SKILL.md').read_text())
+        self.assertCountEqual(judged, ['Ann', 'Ben'])
+
     def test_workshop_mixed_archive_rebuilds_only_the_product_card(self):
         steps = []
         for case, target, submission in [('local', 'output:form_core', 'finish_work_order'),
@@ -379,6 +415,14 @@ class FamilyTests(unittest.TestCase):
         actions = partition_actions(cards, rows)
         self.assertEqual([g.records for g in actions], [[rows[0]], [rows[1]]])
         self.assertTrue(all(g.cards[0]['n'] == 1 for g in actions))
+        for g in actions:
+            scope = {'source_card_count': 2, 'group_count': 1, 'group_record_ids': [g.records[0]['record_id']]}
+            self.assertEqual(g.cards[0]['evidence_scope'], scope)
+            self.assertEqual(group_evidence(g)['buckets'][0]['evidence_scope'], scope)
+            rule = action_rule({'buckets': g.cards, 'action': g.records[0]['source']['event']})
+            self.assertIn('B (1 of 2 card records in this action)',
+                          action_rules.render({'rules': [rule], 'unresolved': []}, g.cards))
+        self.assertNotIn('evidence_scope', cards[0])
         for bad_cards, bad_rows in [(cards * 2, rows), (cards, rows[:1]), (cards, rows * 2),
                                      (cards, [{**rows[0], 'task_event': {'tool': 'seal'}}, rows[1]])]:
             with self.assertRaises(ValueError):
