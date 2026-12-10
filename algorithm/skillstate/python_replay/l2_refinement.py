@@ -191,6 +191,17 @@ def supporting(rule):
     return rule.get("supporting_buckets", rule.get("bucket_ids", []))
 
 
+class RuleFieldError(ValueError):
+    def __init__(self, message, fields):
+        super().__init__(message)
+        self.fields = fields
+
+
+def compatible_override_ids(rule, by_id):
+    return [rid for rid, other in by_id.items()
+            if rid != rule["id"] and overlap(rule["event"], other["event"])]
+
+
 def override_closure(rules):
     by_id = {r["id"]: r for r in rules}
     closure = {}
@@ -198,18 +209,20 @@ def override_closure(rules):
     def visit(rule_id, path):
         if rule_id in path:
             cycle = (*path[path.index(rule_id):], rule_id)
-            raise ValueError(f"Cyclic rule priority: {' -> '.join(cycle)}. Revise the overrides in this cycle "
-                             "using the evidence. An empty overrides list is allowed.")
+            raise RuleFieldError(f"Cyclic rule priority: {' -> '.join(cycle)}. Revise the overrides in this cycle "
+                                 "using the evidence. An empty overrides list is allowed.",
+                                 {rid: ("overrides",) for rid in cycle})
         if rule_id not in closure:
             rule = by_id[rule_id]
             lower = set(rule["overrides"])
             for other in rule["overrides"]:
                 if other not in by_id or not overlap(rule["event"], by_id[other]["event"]):
-                    targets = [rid for rid, obj in by_id.items() if rid != rule_id and overlap(rule['event'], obj['event'])]
+                    targets = compatible_override_ids(rule, by_id)
                     cause = "absent from this candidate" if other not in by_id else "for an incompatible event"
-                    raise ValueError(f"Rule {rule_id} cannot override {other} ({cause}). "
+                    raise RuleFieldError(f"Rule {rule_id} cannot override {other} ({cause}). "
                                      f"Other rule IDs with compatible events: {encode(targets)}. "
-                                     "Only cite a lower-priority rule for the same event when supported by evidence, or use [].")
+                                     "Only cite a lower-priority rule for the same event when supported by evidence, or use [].",
+                                     {rule_id: ("overrides",)})
                 lower.update(visit(other, (*path, rule_id)))
             closure[rule_id] = lower
         return closure[rule_id]
@@ -250,13 +263,15 @@ def validate_policy(value, cards):
             issues.append(f"both supporting_buckets and contrast_buckets cite {encode(shared)}")
         if issues:
             eligible = [c['bucket_id'] for c in cards if matches(rule['event'], c['event'])]
-            raise ValueError(f"Invalid supporting buckets for rule {rule['id']}: {'. '.join(issues)}. "
-                             f"Buckets matching its event: {encode(eligible)}. Keep the citation lists disjoint.")
+            raise RuleFieldError(f"Invalid supporting buckets for rule {rule['id']}: {'. '.join(issues)}. "
+                                 f"Buckets matching its event: {encode(eligible)}. Keep the citation lists disjoint.",
+                                 {rule["id"]: ("supporting_buckets", "contrast_buckets")})
         cited = [by_bucket[i] for i in direct if matches(rule["event"], by_bucket[i]["event"])]
         if not cited or ("supporting_buckets" in rule and len(cited) != len(direct)):
             eligible = [c["bucket_id"] for c in cards if matches(rule["event"], c["event"])]
-            raise ValueError(f"Rule {rule['id']} must cite evidence for its exact event "
-                             f"{encode(rule['event'])}. Eligible buckets: {eligible}.")
+            raise RuleFieldError(f"Rule {rule['id']} must cite evidence for its exact event "
+                                 f"{encode(rule['event'])}. Eligible buckets: {eligible}.",
+                                 {rule["id"]: ("supporting_buckets",)})
         result = rule["result"]
         if rule["event"] == {"submitted": "*"}:
             if set(result) != {"choose"} or not all(correct_submission(c) and
@@ -342,10 +357,12 @@ def candidate_retry_prompt(prompt, error, rejected_text, cards, model):
     return append(feedback)
 
 
-def request(factory, folder, prompt, schema, validate, metadata, *, candidate_cards=None, replay_wire_schema=None):
+def request(factory, folder, prompt, schema, validate, metadata, *, candidate_cards=None, replay_wire_schema=None,
+            candidate_edit=None, field_repair=None, recover_validation=None):
     folder.mkdir(parents=True, exist_ok=True)
     replay = metadata.get("phase") == "verification"
-    response_format = {"type": "json_schema", "json_schema": {"name": "result", "schema": schema}}
+    wire, assemble = candidate_edit or (schema, None)
+    response_format = {"type": "json_schema", "json_schema": {"name": "result", "schema": wire}}
     if replay:
         if replay_wire_schema is None:
             response_format = {"type": "json_object"}
@@ -365,7 +382,10 @@ def request(factory, folder, prompt, schema, validate, metadata, *, candidate_ca
         return validate(value)
 
     def signature_for(fmt):
-        return hashlib.sha256(json.dumps([prompt, fmt], sort_keys=True).encode()).hexdigest()
+        inputs = [prompt, fmt]
+        if candidate_edit:
+            inputs.append(candidate_edit[0])
+        return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
 
     signature = signature_for(schema)
     saved = folder / "result.json"
@@ -380,16 +400,17 @@ def request(factory, folder, prompt, schema, validate, metadata, *, candidate_ca
         return value
     feedback = None
     rejected_text = ""
+    active_prompt = prompt
     for retry in range(3):
         attempt = folder / f"attempt-{1 + len(list(folder.glob('attempt-*')))}"
         attempt.mkdir()
         model = factory(attempt)
         try:
-            attempt_prompt = prompt
-            if feedback and candidate_cards is not None:
+            attempt_prompt = active_prompt
+            if feedback and candidate_cards is not None and assemble is None:
                 attempt_prompt = candidate_retry_prompt(prompt, feedback, rejected_text, candidate_cards, model)
             elif feedback:
-                attempt_prompt = [*prompt[:-1], {**prompt[-1], "content": prompt[-1]["content"] +
+                attempt_prompt = [*active_prompt[:-1], {**active_prompt[-1], "content": active_prompt[-1]["content"] +
                                   "\n\nCorrect the previous validation error and return the complete JSON object. " + feedback}]
             generation = model.generate(attempt_prompt, model.settings.extraction_tokens, metadata,
                                         response_format=response_format)
@@ -401,7 +422,13 @@ def request(factory, folder, prompt, schema, validate, metadata, *, candidate_ca
                             "keep each reason brief, and close the object immediately.")
             raw = generation.skill()
             try:
-                value = checked(json.loads(raw, object_pairs_hook=unique_keys, parse_constant=invalid_constant))
+                value = json.loads(raw, object_pairs_hook=unique_keys, parse_constant=invalid_constant)
+                if assemble is not None:
+                    error = next(Draft7Validator(wire).iter_errors(value), None)
+                    if error:
+                        raise ValueError(f"Invalid scoped edit at {list(error.path)}: {error.message}")
+                    value = assemble(value)
+                value = checked(value)
             except ValueError as exc:
                 if replay or candidate_cards:
                     feedback = str(exc)
@@ -409,7 +436,14 @@ def request(factory, folder, prompt, schema, validate, metadata, *, candidate_ca
                         raise InvalidCandidate(feedback) from exc
                     if candidate_cards:
                         rejected_text = raw
-                raise
+                    if field_repair and isinstance(exc, RuleFieldError):
+                        active_prompt, wire, assemble = field_repair(value, exc)
+                        response_format = {"type": "json_schema", "json_schema": {"name": "result", "schema": wire}}
+                        feedback = None
+                if retry != 2 or recover_validation is None:
+                    raise
+                value = checked(recover_validation(exc))
+                dump(attempt / "error.json", {"error": repr(exc), "resolution": "unverified_evidence"})
             dump(saved, {"input_sha256": signature, "value": value})
             return value
         except Exception as exc:

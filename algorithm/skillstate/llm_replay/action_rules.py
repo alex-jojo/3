@@ -1,0 +1,108 @@
+"""The wire format and solver-facing text for one concrete action."""
+from collections import defaultdict
+
+from jsonschema import Draft7Validator
+
+from ..python_replay.l1_support import encode
+from ..python_replay.l2_refinement import object_schema
+
+
+PROPOSE = """Write one rule for the supplied concrete action, including its arguments.
+Describe its effects in conditional branches inside that rule. Use only pre-action facts
+in each condition. Give a testable prediction or a precise procedure in each effect.
+Make conditions mutually exclusive. Merge cases that follow the same transformation.
+For example, a bit flip can describe both 0 going to 1 and 1 going to 0. Cite the
+supporting training buckets for each branch. Leave uncovered states in unresolved.
+For a label submission, describe when that label would be accepted or rejected.
+A rejected submission only excludes that label for that input."""
+
+REFLECT = """Revise the branches of the single action rule using the supplied training
+triples and replay findings. Compare the selected branch's prediction to the observed
+effect. For an uncovered state, add a branch only when supported. Keep supported cases,
+resolve overlapping conditions and merge equivalent transformations. Check regressions
+against earlier supported triples. Return the complete rule and its unresolved states."""
+
+JUDGE = """The rule has mutually exclusive branches numbered from 1. Use only the
+pre-action state and concrete action to select the applicable branch before comparing
+its prediction with the observation. Return its number in branch only for applies=yes.
+If no condition holds, return applies=no and branch=null. If the facts are insufficient
+or multiple conditions hold, return applies=unknown and branch=null. In both cases
+return effect=unknown. Branch order conveys no priority."""
+
+PROTOCOL = 'concrete_action_branch_triple_v8'
+
+
+def policy_schema(event, cards):
+    text = {'type': 'string', 'minLength': 1}
+    citations = {'type': 'array', 'minItems': 1, 'items': {'enum': [c['bucket_id'] for c in cards]}}
+    branch = object_schema({'when': text, 'effect': text, 'supporting_buckets': citations})
+    rule = object_schema({'id': {'const': 'R1'}, 'event': {'enum': [event]},
+                          'branches': {'type': 'array', 'items': branch}})
+    return object_schema({'rules': {'type': 'array', 'minItems': 1, 'maxItems': 1, 'items': rule},
+                          'unresolved': {'type': 'array', 'items': text}})
+
+
+def validator(schema):
+    check = Draft7Validator(schema)
+
+    def validate(policy):
+        error = next(check.iter_errors(policy), None)
+        if error:
+            raise ValueError(f'Invalid action rule at {list(error.path)}: {error.message}')
+        conditions = set()
+        for b in policy['rules'][0]['branches']:
+            condition = b['when'].strip()
+            if not condition or not b['effect'].strip() or condition in conditions:
+                raise ValueError('Each branch needs a distinct nonempty condition and a testable effect')
+            conditions.add(condition)
+        return policy
+
+    return validate
+
+
+def operational_policy(selected, candidates):
+    """Withhold contradicted predictions while retaining the action and its sound branches."""
+    witnesses = defaultdict(set)
+    earlier_conflicts = set()
+    before_selection = True
+    for candidate in candidates:
+        branches = candidate['policy']['rules'][0]['branches']
+        for row in candidate['report']['records']:
+            finding, = row['assessments']
+            if finding['verdict'] == 'conflict':
+                b = branches[finding['branch'] - 1]
+                witnesses[b['when'], b['effect']].add(row['record_id'])
+                if before_selection:
+                    earlier_conflicts.add(row['record_id'])
+        if candidate is selected:
+            before_selection = False
+
+    policy = selected['policy']
+    rule, = policy['rules']
+    for row in selected['report']['records']:
+        finding, = row['assessments']
+        if row['record_id'] in earlier_conflicts and finding['branch'] is not None and finding['verdict'] == 'unknown':
+            b = rule['branches'][finding['branch'] - 1]
+            witnesses[b['when'], b['effect']].add(row['record_id'])
+    kept, withheld = [], {}
+    notes = list(policy['unresolved'])
+    for number, branch in enumerate(rule['branches'], 1):
+        conflicts = witnesses.get((branch['when'], branch['effect']))
+        if conflicts:
+            withheld[str(number)] = sorted(conflicts)
+            kept.append({**branch, 'effect': 'Unknown.'})
+            notes.append(f"Unresolved effect when {branch['when']} (training record {min(conflicts)}).")
+        else:
+            kept.append(branch)
+    return {'rules': [{**rule, 'branches': kept}], 'unresolved': notes}, withheld
+
+
+def render(policy):
+    rule, = policy['rules']
+    lines = ['## Action ' + encode(rule['event']), '']
+    for b in rule['branches']:
+        lines.append(f"- When {b['when']}, {b['effect']} (evidence: {', '.join(b['supporting_buckets'])})")
+    lines.append('\nThe effect is unknown when no single branch applies.')
+    if policy['unresolved']:
+        lines.extend(['', '### Unresolved', '', *('- ' + note for note in policy['unresolved'])])
+    return '\n'.join(lines) + '\n'

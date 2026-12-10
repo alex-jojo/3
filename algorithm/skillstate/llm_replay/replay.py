@@ -3,9 +3,13 @@ import hashlib
 import json
 import re
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from itertools import product
 
+from ..python_replay.l1_support import encode
 from ..python_replay.l2_refinement import messages, object_schema, override_closure, request
+from . import action_rules
+from .event_family import rule_action
 
 
 LABELS = ("support", "conflict", "unknown")
@@ -33,21 +37,83 @@ feedback as support."""
 JUDGE = JUDGE_BODY + " Return one JSON object with rule_id, verdict and reason."
 
 
-FILTERED_PROTOCOL = "event_literal_prefilter_overrides_v3"
-FILTERED_JUDGE = JUDGE_BODY + """ Return rule_id, applies, verdict and reason.
-Decide applies from the action and pre-action facts alone: yes when both the event and condition
-match, no when either is false, unknown when applicability cannot be determined. For no or
-unknown return verdict unknown. For yes, judge the prediction using observed evidence;
-insufficient outcome evidence means applies yes and verdict unknown."""
+FILTERED_PROTOCOL = "event_grounded_condition_effect_v6_evidence_choices"
+CITATION_ROOTS = {"applies": ("event", "task_event", "condition"), "effect": ("observed", "recorded_effect")}
+FILTERED_JUDGE = """Check one rule against one public action triple. Make two separate findings.
+For applies, compare the event and condition to the action and pre-action facts. Cite specific JSON
+Pointers into /event, /task_event or /condition of the record; for an unconditional rule cite the
+matching event. For effect, compare each required prediction with the observed result. Cite specific
+JSON Pointers into /observed or /recorded_effect. A match requires evidence for every required
+effect; a contradiction requires a directly inconsistent observation. Missing or inconclusive
+evidence is unknown. A true condition supplies no outcome evidence. A final snapshot describes
+what was present; claiming an action added something requires evidence about the change.
+For a label choice, rejection excludes only the submitted label. Bind arguments and derived
+predictions using the public context. If applies is no or unknown, return effect unknown.
+Choose evidence paths from the corresponding part of this triple, starting below record
+(for example /event/tool). When evidence is missing, use unknown and an empty evidence list.
+Explain each finding separately. Do not infer hidden facts or repair the rule."""
 
 
-def checked_applicability(answer):
-    if answer["applies"] != "yes" and answer["verdict"] != "unknown":
-        raise ValueError("Only applies=yes permits support or conflict")
+class EvidenceCitationError(ValueError):
+    """The cited evidence cannot establish the reported finding."""
+
+
+def evidence_choices(record, roots):
+    def paths(value, pointer):
+        if value is None:
+            return
+        yield pointer
+        if isinstance(value, dict):
+            children = value.items()
+        elif isinstance(value, list):
+            children = enumerate(value)
+        else:
+            return
+        for key, child in children:
+            token = str(key).replace("~", "~0").replace("/", "~1")
+            yield from paths(child, f"{pointer}/{token}")
+
+    choices = []
+    for root in roots:
+        if root in record:
+            # A bare root never identifies a particular piece of evidence.
+            choices.extend(path for path in paths(record[root], "/" + root) if path != "/" + root)
+    if not choices:
+        return {"const": []}
+    return {"type": "array", "items": {"type": "string", "enum": choices}}
+
+
+def evidence_at(record, pointer, roots):
+    parts = pointer.split("/")
+    if len(parts) < 3 or parts[0] or parts[1] not in roots:
+        raise EvidenceCitationError(f"Expected a specific record evidence path under {roots}: {pointer!r}")
+    value = record
+    for part in parts[1:]:
+        key = part.replace("~1", "/").replace("~0", "~")
+        if isinstance(value, list) and re.fullmatch("0|[1-9][0-9]*", key) and int(key) < len(value):
+            value = value[int(key)]
+        elif isinstance(value, dict) and key in value:
+            value = value[key]
+        else:
+            raise EvidenceCitationError(f"Evidence path absent from the triple: {pointer!r}")
+    return value
+
+
+def check_findings(answer, record):
+    if answer["applies"] != "yes" and answer["effect"] != "unknown":
+        raise ValueError("Only applies=yes permits judging an effect")
+    for finding, roots in CITATION_ROOTS.items():
+        refs = answer[finding + "_evidence"]
+        for ref in refs:
+            value = evidence_at(record, ref, roots)
+            if value is None and answer[finding] != "unknown":
+                raise EvidenceCitationError(f"Null evidence cannot establish {finding}: {ref}")
+        if answer[finding] != "unknown" and not refs:
+            raise EvidenceCitationError(f"A decisive {finding} requires evidence from the triple")
     return answer
 
 
-def effective_verdict(answers, priorities):
+def effective_verdict(answers, priorities, choices=None):
     """Annotate independent judgments with the effect of the policy's precedence graph."""
     shadowed_by = {a["rule_id"]: [] for a in answers}
     for a in answers:
@@ -57,13 +123,17 @@ def effective_verdict(answers, priorities):
     annotated = [{**a, "overridden_by": shadowed_by[a["rule_id"]]} for a in answers]
     remaining = [a for a in annotated if not a["overridden_by"]]
     active = [a for a in remaining if a["applies"] == "yes"]
-    possibly_shadowed = {lower for a in remaining if a["applies"] == "unknown"
-                         for lower in priorities[a["rule_id"]]}
+    uncertain = [a for a in remaining if a["applies"] == "unknown"]
+    # An uncertain override with the same label cannot change the decision for this record.
+    possibly_shadowed = {lower for a in uncertain for lower in priorities[a["rule_id"]]
+                         if not choices or choices[a["rule_id"]] != choices[lower]}
     if any(a["verdict"] == "conflict" and a["rule_id"] not in possibly_shadowed for a in active):
         return annotated, "conflict", "contradicted_by_record"
     if any(a["rule_id"] in possibly_shadowed and a["verdict"] != "unknown" for a in active):
         return annotated, "unknown", "undetermined_priority"
     if any(a["verdict"] == "support" for a in active):
+        if choices and len({choices[a["rule_id"]] for a in active + uncertain}) > 1:
+            return annotated, "unknown", "undetermined_choice"
         return annotated, "support", "matches_record"
     return annotated, "unknown", ("undetermined" if any(a["applies"] != "no" for a in remaining)
                                   else "no_applicable_rule")
@@ -121,13 +191,16 @@ def historical_evidence(record):
     return history
 
 
-def verify(context, policy, records, factory, folder, instance, workers, *, prefilter=False):
+def verify(context, policy, records, factory, folder, instance, workers, *, prefilter=False, branched=False):
     rules = policy["rules"]
     rule_ids = [rule["id"] for rule in rules]
     if len(set(rule_ids)) != len(rules) or len({r["record_id"] for r in records}) != len(records):
         raise ValueError("Direct replay requires unique rule IDs and record IDs")
 
-    priorities = override_closure(rules) if prefilter else None
+    if branched and (len(rules) != 1 or any(encode(rule_action(r)) != encode(rules[0]["event"]) for r in records)):
+        raise ValueError("Branch replay requires one rule and triples for its concrete action")
+    priorities = override_closure(rules) if prefilter and not branched else None
+    grounded = prefilter or branched
 
     def judge(pair):
         record, rule = pair
@@ -135,39 +208,84 @@ def verify(context, policy, records, factory, folder, instance, workers, *, pref
         reason = literal_mismatch(rule["event"], record) if prefilter else None
         if reason:
             return record["record_id"], {"rule_id": rid, "verdict": "unknown", "reason": reason,
-                                         "applies": "no", "source": "literal_event_prefilter"}
-        payload = {"rule": {"rule_id": rid, "condition": rule["when"], "event": rule["event"],
-                            "outcome": rule["result"]}, "record": historical_evidence(record)}
+                                         "applies": "no", "effect": "unknown", "source": "literal_event_prefilter"}
+        claim = {"rule_id": rid, "event": rule["event"]}
+        if branched:
+            # The scope check above verified the binding for this particular call.
+            claim["event"] = record["source"]["event"]
+            claim["branches"] = [dict(branch=i, when=b["when"], effect=b["effect"])
+                                 for i, b in enumerate(rule["branches"], 1)]
+        else:
+            claim.update(condition=rule["when"], outcome=rule["result"])
+        payload = {"rule": claim, "record": historical_evidence(record)}
         schema = object_schema({"rule_id": {"const": rid}, "verdict": {"enum": list(LABELS)},
                                 "reason": {"type": "string", "pattern": r"\S"}})
-        if prefilter:
-            schema = object_schema({**schema["properties"], "applies": {"enum": ["yes", "no", "unknown"]}})
+        if grounded:
+            refs = {"type": "array", "items": {"type": "string"}}
+            reason_text = schema["properties"]["reason"]
+            schema = object_schema({"rule_id": {"const": rid}, "applies": {"enum": ["yes", "no", "unknown"]},
+                                    "applies_evidence": refs, "applies_reason": reason_text,
+                                    "effect": {"enum": ["match", "contradiction", "unknown"]},
+                                    "effect_evidence": refs, "effect_reason": reason_text})
+        if branched:
+            schema["properties"]["branch"] = {"enum": [None, *range(1, len(rule["branches"]) + 1)]}
+            schema["required"].append("branch")
         key = json.dumps([record["record_id"], rid]).encode()
         path = folder / hashlib.sha256(key).hexdigest()
         metadata = {"phase": "verification", "endpoint": "extraction", "instance": instance,
                     "case": record["source"]["case"], "record_id": record["record_id"], "rule_id": rid}
         # Use a decoder-compatible string constraint. The original schema still validates
         # non-whitespace reasons locally and identifies compatible saved judgments.
-        wire_properties = {**schema["properties"], "reason": {"type": "string", "minLength": 1}}
+        wire_properties = {k: ({"type": "string", "minLength": 1} if k.endswith("reason") else spec)
+                           for k, spec in schema["properties"].items()}
+        if grounded:
+            for finding, roots in CITATION_ROOTS.items():
+                wire_properties[finding + "_evidence"] = evidence_choices(payload["record"], roots)
         wire_schema = {**schema, "properties": wire_properties}
-        prompt = messages(context, FILTERED_JUDGE if prefilter else JUDGE, payload)
-        answer = request(factory, path, prompt, schema, checked_applicability if prefilter else lambda x: x,
-                         metadata, replay_wire_schema=wire_schema)
+        instruction = FILTERED_JUDGE if grounded else JUDGE
+        if branched:
+            instruction += "\n" + action_rules.JUDGE
+        prompt = messages(context, instruction, payload)
+
+        def validate(answer):
+            if branched and ((answer["branch"] is not None) != (answer["applies"] == "yes")):
+                raise EvidenceCitationError("A decisive applicability finding must identify exactly one branch")
+            if branched and answer["branch"] is not None:
+                # JSON Schema accepts 1.0 for the enumerated integer 1.
+                answer = {**answer, "branch": int(answer["branch"])}
+            return check_findings(answer, payload["record"]) if grounded else answer
+
+        def unverified(error):
+            if not isinstance(error, EvidenceCitationError):
+                raise error
+            reason = f"Evidence citation failed validation after retries: {error}"
+            return {"rule_id": rid, "applies": "unknown", "applies_evidence": [], "applies_reason": reason,
+                    "effect": "unknown", "effect_evidence": [], "effect_reason": reason,
+                    **({"branch": None} if branched else {})}
+
+        answer = request(factory, path, prompt, schema, validate,
+                         metadata, replay_wire_schema=wire_schema, recover_validation=unverified if grounded else None)
+        if grounded:
+            verdict = {"match": "support", "contradiction": "conflict", "unknown": "unknown"}[answer["effect"]]
+            answer = {**answer, "verdict": verdict,
+                      "reason": answer["applies_reason"] + " " + answer["effect_reason"]}
         return record["record_id"], answer
 
     assessments = {r["record_id"]: [] for r in records}
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    shared_pool = getattr(factory, 'request_pool', None)
+    with (nullcontext(shared_pool) if shared_pool is not None else ThreadPoolExecutor(max_workers=workers)) as pool:
         for record_id, answer in pool.map(judge, product(records, rules)):
             assessments[record_id].append(answer)
-    report = summarize(records, rule_ids, assessments, priorities=priorities)
-    if prefilter:
+    choices = {r["id"]: encode(r["result"]["choose"]) for r in rules if "choose" in r.get("result", {})}
+    report = summarize(records, rule_ids, assessments, priorities=priorities, choices=choices)
+    if grounded:
         total = len(records) * len(rules)
         skipped = sum(a.get("source") == "literal_event_prefilter" for row in assessments.values() for a in row)
         report["replay_pairs"] = {"total": total, "prefiltered_unknown": skipped, "model_pairs": total - skipped}
     return report
 
 
-def summarize(records, rule_ids, assessments, *, priorities=None):
+def summarize(records, rule_ids, assessments, *, priorities=None, choices=None):
     # Record coverage is a separate statistic for ranking rounds. Every pair
     # retains its own verdict even if another rule explains the same record.
     counts = dict.fromkeys(LABELS, 0)
@@ -180,7 +298,7 @@ def summarize(records, rule_ids, assessments, *, priorities=None):
         for answer in answers:
             by_rule[answer["rule_id"]][answer["verdict"]] += 1
         if priorities is not None:
-            answers, verdict, reason = effective_verdict(answers, priorities)
+            answers, verdict, reason = effective_verdict(answers, priorities, choices)
         else:
             seen = {a["verdict"] for a in answers}
             verdict = next((label for label in ("conflict", "support") if label in seen), "unknown")

@@ -96,3 +96,30 @@ def group_evidence(group):
         if members:
             bucket['concrete_event_counts'] = [[s, e, n] for (s, e), n in members.items()]
     return {**evidence, 'event_family': group.key, 'concrete_events': events}
+
+
+def rule_action(record):
+    """Bind a dependency call's current-order argument using the pre-action evidence."""
+    source = record['source']
+    event = source['event']
+    if source.get('family') != 'dependency':
+        return event
+    order = record['condition'].get('opening', {}).get('initial', {}).get('work_order_id')
+    args = event.get('arguments')
+    if isinstance(order, str) and order and isinstance(args, dict) and args.get('work_order_id') == order:
+        return {**event, 'arguments': {**args, 'work_order_id': {'from': 'opening.initial.work_order_id'}}}
+    return event
+
+
+def partition_actions(cards, records):
+    """Split L1 buckets by the action and its task-relevant argument bindings."""
+    cards_by_id = {c['bucket_id']: c for c in cards}
+    groups = {}
+    for family in partition(cards, records):
+        for row in family.records:
+            key = 'exact:' + canonical(rule_action(row))
+            groups.setdefault(key, Group(key)).records.append(row)
+    for group in groups.values():
+        counts = Counter(r['bucket_id'] for r in group.records)
+        group.cards = [{**cards_by_id[bid], 'n': n} for bid, n in counts.items()]
+    return [groups[k] for k in sorted(groups)]

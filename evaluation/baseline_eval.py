@@ -1,5 +1,6 @@
 """Evaluate a baseline artifact with the task family's shared execution protocol."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import partial
 from itertools import count
@@ -176,7 +177,9 @@ def evaluation_output(destination):
 
 def evaluate(suite, method, skills, destination, *, model, base_url, tokenizer=None, metadata=None,
              cases=None, feedback="hidden", isolate_vllm_cache=False, test_tokens=None,
-             context_window=Settings.context_window, refinement_dir=None, require_actual=True):
+             context_window=Settings.context_window, refinement_dir=None, require_actual=True, case_workers=1):
+    if not 1 <= case_workers <= 12:
+        raise ValueError("Expected between one and twelve case workers")
     if method not in METHODS:
         raise ValueError(f"Unknown held-out comparison method: {method}")
     if len(suite.questions) != 12:
@@ -217,21 +220,26 @@ def evaluate(suite, method, skills, destination, *, model, base_url, tokenizer=N
             timeout=settings.timeout, max_retries=0) as client:
         if suite.protocol == "interactive":
             suite.interactive.base = stage / "native"
-        rows = []
-        for qid in cases:
+        def evaluate_case(qid):
             if qid not in skills:
                 save(stage / "cases" / qid / "unscored.json", {"id": qid, "reason": "missing_case_skill"})
-                continue
+                return None
             skill = skills[qid]
             folder = stage / "cases" / qid
             try:
-                row = run_case(suite, qid, method, skill, folder, settings, client, generate=generate,
-                               feedback=feedback)
+                return run_case(suite, qid, method, skill, folder, settings, client, generate=generate,
+                                feedback=feedback)
             except ContextLimit as error:
-                missing.append(qid)
                 save(folder / "unscored.json", {"id": qid, "reason": "context_limit", "detail": str(error)})
-                continue
-            rows.append(row)
+                return None
+
+        if case_workers == 1:
+            results = [evaluate_case(qid) for qid in cases]
+        else:
+            with ThreadPoolExecutor(max_workers=min(case_workers, len(cases))) as pool:
+                results = list(pool.map(evaluate_case, cases))
+        missing.extend(qid for qid, row in zip(cases, results) if row is None and qid in skills)
+        rows = [row for row in results if row is not None]
         correct = sum(r["success"] for r in rows)
         metrics = {**(metadata or {}), "evaluation_protocol": PROTOCOL, "family": suite.family,
                    "instance": suite.instance, "protocol": suite.protocol, "method": method, "model": model,
@@ -243,6 +251,8 @@ def evaluate(suite, method, skills, destination, *, model, base_url, tokenizer=N
                    "skill_sha256_by_case": {q: sha(skills[q]) for q in cases if skills.get(q)},
                    "cases": rows, "test_model_calls": sum(r["model_calls"] for r in rows),
                    "format_errors_version": FORMAT_ERRORS_VERSION, "format_errors": sum(r["format_errors"] for r in rows)}
+        if case_workers > 1:
+            metrics["case_workers"] = min(case_workers, len(cases))
         if isolate_vllm_cache:
             metrics["cache_isolation"] = "vllm_per_request"
         metrics["answer_protocol"] = CHAT_PROTOCOL
@@ -277,6 +287,8 @@ def main(argv=None):
     parser.add_argument("method", choices=METHODS)
     parser.add_argument("--protocol", choices=("interactive", "selection"))
     parser.add_argument("--case")
+    parser.add_argument("--case-workers", type=int, default=1, choices=range(1, 13),
+                        help="Maximum simultaneous cases within this instance")
     parser.add_argument("--histories", type=Path, help="Published floor-plan TRAINING20.jsonl for direct20")
     parser.add_argument("--skill-file", type=Path)
     parser.add_argument("--case-skills", type=Path)
@@ -307,7 +319,7 @@ def main(argv=None):
             refinement_dir = refinement_dir / "refinement"
     result = evaluate(suite, args.method, skills, args.out, model=args.model, base_url=args.base_url,
                       cases=cases, refinement_dir=refinement_dir, feedback=args.feedback, tokenizer=args.tokenizer,
-                      test_tokens=args.test_tokens,
+                      test_tokens=args.test_tokens, case_workers=args.case_workers,
                       isolate_vllm_cache=args.isolate_vllm_cache)
     print(f"{result['correct']}/{result['total']} correct; {result['total']}/{result['planned']} scored")
     return int(result["status"] != "complete")
