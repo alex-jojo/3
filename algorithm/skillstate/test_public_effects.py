@@ -66,24 +66,19 @@ class PublicEffectsTests(unittest.TestCase):
 
                 data = group(rows)
                 tasks = build_tasks(data, "GB09")
-                pack, = [task for task in tasks if task["event"]["tool"] == "pack"]
+                pack, = tasks
+                self.assertEqual(pack["event"]["tool"], "pack")
                 self.assertEqual(len(pack["evidence"]), 3)
                 self.assertEqual(pack["effect"]["feedback"]["value"], {"reward": 0})
-                seals = [task for task in tasks if task["event"]["tool"] == "seal"]
-                self.assertEqual(len(seals), 3)
-                expected = {"won": {"reward": 0, field: True}, "lost": {"reward": 0, field: False},
-                            "unreported": {"reward": 0}}
-                for task in seals:
-                    member, = task["evidence"]
-                    self.assertEqual(task["effect"]["feedback"]["value"], expected[member["case"]])
-
-                _, _, records = prepare([{"bucket": t, "skill": "Seal evidence."} for t in tasks], data, "GB09")
-                failed, = [r for r in records if r["source"]["case"] == "lost" and r["task_event"]["tool"] == "seal"]
-                for case, verdict in (("won", "conflict"), ("lost", "support"), ("unreported", "unknown")):
-                    prediction = {"feedback": {"kind": "feedback", "value": expected[case]}}
-                    rule = {"id": "r", "result": {"fixed": prediction}}
-                    answer = {"r": {"applies": "yes", "reason": "Seal action."}}
-                    self.assertEqual(assess_record(failed, [rule], answer, {"r": set()})["verdict"], verdict)
+                _, proposal, records = prepare([{"bucket": pack, "skill": "Packing evidence."}], data, "GB09")
+                self.assertEqual(proposal["case_outcomes"], pack["case_outcomes"])
+                feedback = {r["case"]: r["feedback"] for r in proposal["case_outcomes"]}
+                for case, success in (("won", True), ("lost", False)):
+                    self.assertEqual(feedback[case], {"reward": 0, "terminal.outcome": {"task_success": success}}
+                                     if nested else {"reward": 0, field: success})
+                self.assertEqual(feedback["unreported"], {"reward": 0})
+                self.assertTrue(all(r["task_event"]["tool"] == "pack" and r["source"]["feedback"] == {"reward": 0}
+                                    for r in records))
 
     def test_read_then_change_and_terminal_timing(self):
         def receipt(items):

@@ -57,13 +57,15 @@ def pair_regressions(previous, current):
             for rid, rows in lost.items()]
 
 
-def reflection_evidence(context, policy, report, cards, model, summary, regressions, instruction, family):
+def reflection_evidence(context, policy, report, cards, model, summary, regressions, instruction, family, outcomes=()):
     lost = {rid for entry in regressions for rid in entry['lost_records']}
     failures = [r for r in report['records'] if r['verdict'] != 'support' or r['record_id'] in lost]
     failures.sort(key=lambda r: (r['record_id'] not in lost, r['verdict'] != 'conflict'))
     payload = dict(event_family=family, candidate=policy, l1_cards=cards, rule_counts=report['rule_counts'],
                    verification_counts=report['counts'], verification_by_event=summary, support_regressions=regressions,
                    failures=[], deferred_record_ids=[r['record_id'] for r in failures])
+    if outcomes:
+        payload['case_outcomes'] = outcomes
     for row in failures:
         detail = {k: row[k] for k in ('record_id', 'bucket_id', 'assessments', 'verdict')}
         trial = {**payload, 'failures': [*payload['failures'], {**detail, **historical_evidence(row)}],

@@ -10,7 +10,7 @@ from urllib.error import URLError
 from urllib.request import Request, urlopen
 
 from .task_effects import PUBLIC_SCHEMAS
-from .bucket_skills import dump, generate_instance
+from .bucket_skills import dump, generate_instance, l1_reuse_plan
 
 SYSTEM = """Use the public task context below to interpret fields, actions, and feedback. You are synthesizing one clean, non-contradictory operational SKILL.md for a single environment instance from a set of bucket-level observation cards. Treat the cards as evidence, not as infallible rules."""
 
@@ -127,22 +127,38 @@ def synthesis_messages(public_context, rows):
             {"role": "user", "content": USER + "\n\n" + json.dumps(cards, ensure_ascii=False, separators=(",", ":"))}]
 
 
+def load_l1(inputs, instance, args, factory, scope, data, *, generate=generate_instance):
+    root = args.output / "L1" / scope
+    tasks = None
+    if args.l1_root is not None:
+        archive = json.loads((args.l1_root / instance / "skills.json").read_bytes())
+        tasks = [task for task, saved in l1_reuse_plan(archive, data, instance) if saved is None]
+        if not tasks:
+            return archive
+        root = args.output / "L1-rebuilt" / scope
+        if root.resolve() == args.l1_root.resolve():
+            raise ValueError("Choose a rebuild output separate from the archived L1 cards")
+    for retry in range(3):
+        try:
+            generate(inputs, instance, args.buckets, root, args.workers, factory, args.gpu, MODEL, tasks=tasks)
+            break
+        except RuntimeError as exc:
+            if retry == 2 or not str(exc).startswith("Some buckets are incomplete"):
+                raise
+            print(instance, "retrying incomplete L1 buckets", flush=True)
+    generated = json.loads((root / instance / "skills.json").read_bytes())
+    if tasks is None:
+        return generated
+    replacements = {row["bucket"]["id"]: row for row in generated}
+    return [replacements.get(row["bucket"]["id"], row) for row in archive]
+
+
 def run_instance(inputs, instance, args, factory):
     from .l2_refinement import refine
     from .effect_buckets import for_family
     data = for_family(json.loads(args.buckets.read_bytes()), inputs.family)
     scope = inputs.family if data.get("schema") in PUBLIC_SCHEMAS else ""
-    l1_root = args.l1_root or args.output / "L1" / scope
-    if args.l1_root is None:
-        for retry in range(3):
-            try:
-                generate_instance(inputs, instance, args.buckets, l1_root, args.workers, factory, args.gpu, MODEL)
-                break
-            except RuntimeError as exc:
-                if retry == 2 or not str(exc).startswith("Some buckets are incomplete"):
-                    raise
-                print(instance, "retrying incomplete L1 buckets", flush=True)
-    rows = json.loads((l1_root / instance / "skills.json").read_bytes())
+    rows = load_l1(inputs, instance, args, factory, scope, data)
     folder = args.output / "L2" / scope / instance
     refine(inputs, instance, rows, data, folder,
            factory, args.workers, args.max_reflections)

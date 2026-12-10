@@ -5,7 +5,8 @@ from jsonschema import Draft7Validator
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
-from .bucket_skills import build_tasks, dump
+from .bucket_skills import dump, l1_reuse_plan
+from .effect_buckets import action_section, case_outcomes, outcome_instruction
 from . import channel_replay
 from .task_effects import DELTA_INSTRUCTION, PUBLIC_SCHEMAS, SEMANTIC_SCHEMA, SEMANTIC_SCHEMAS
 from .l1_support import encode
@@ -680,11 +681,12 @@ def proposal_evidence(cards, records):
 
 
 def prepare(rows, data, instance):
-    tasks = build_tasks(data, instance)
-    if len(rows) != len(tasks) or any(row["bucket"] != task for row, task in zip(rows, tasks)):
-        raise ValueError("L1 cards do not match the supplied buckets")
+    section = action_section(data, instance)
+    rows = [row for _, row in l1_reuse_plan(rows, data, instance)]
+    if any(row is None for row in rows):
+        raise ValueError("Mixed protocol and learnable records require rebuilding the affected L1 cards")
     sources = {}
-    for parent in data["instances"][instance]["buckets"]:
+    for parent in section["buckets"]:
         for leaf in parent["event_buckets"]:
             for row in leaf["members"]:
                 sources[row["case"], row["action_id"]] = row
@@ -702,7 +704,11 @@ def prepare(rows, data, instance):
                 records[-1]["task_event"] = bucket["event"]
             if data.get("schema") == SEMANTIC_SCHEMA:
                 records[-1]["bucket_schema"] = data["schema"]
-    return cards, proposal_evidence(cards, records), records
+    evidence = proposal_evidence(cards, records)
+    outcomes = case_outcomes(section)
+    if outcomes:
+        evidence["case_outcomes"] = outcomes
+    return cards, evidence, records
 
 
 def render(policy):
@@ -845,7 +851,7 @@ def restore_exact_events(previous, current, cards):
 
 
 def reflection_payload(inputs, instance, policy, report, cards, model, summary, regressions, instruction=REFLECT,
-                       *, family=None):
+                       *, family=None, outcomes=()):
     lost = {key for change in regressions for key in change["lost_records"]}
     failures = [r for r in report["records"] if r["verdict"] != "support"]
     failures.sort(key=lambda r: (r["record_id"] not in lost, r["verdict"] != "conflict"))
@@ -864,6 +870,8 @@ def reflection_payload(inputs, instance, policy, report, cards, model, summary, 
                "support_regressions": regressions,
                "failures": [], "trajectories": {}, "l1_cards": cards,
                "deferred_record_ids": [r["record_id"] for r in failures]}
+    if outcomes:
+        payload["case_outcomes"] = outcomes
     if family is not None:
         from ..llm_replay.replay import historical_evidence
         del payload["trajectories"]
@@ -905,6 +913,10 @@ def refine_group(inputs, instance, cards, evidence, records, bucket_schema, fold
     schema = scoped_policy_schema(cards)
     validate = lambda value: validate_policy(scope_candidate_priorities(value), cards)
     proposal, reflection = PROPOSE, REFLECT
+    outcomes = evidence.get("case_outcomes", [])
+    if outcomes:
+        proposal += "\n" + outcome_instruction(outcomes)
+        reflection += "\n" + outcome_instruction(outcomes)
     if bucket_schema in PUBLIC_SCHEMAS:
         instructions = ("\nUse opening facts and the recorded pre-action state. State paths use zero-based JSON "
                         "Pointers. Predict supported channels independently. Missing fields are unknown.")
@@ -963,7 +975,7 @@ def refine_group(inputs, instance, cards, evidence, records, bucket_schema, fold
         if report["counts"]["support"] == len(records) or round_id == max_reflections:
             break
         payload = reflection_payload(inputs, instance, checked_policy, report, cards, factory(current / "count"),
-                                     summary, regressions, reflection, family=family)
+                                     summary, regressions, reflection, family=family, outcomes=outcomes)
         if family is not None:
             dump(current / "reflection-input.json", payload)
         prompt = messages(inputs.pyramid_context, reflection, payload)

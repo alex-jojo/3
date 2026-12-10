@@ -4,10 +4,10 @@ from collections import Counter
 
 from .python_replay import l2_refinement as baseline
 from .python_replay.bucket_skills import dump
-from .python_replay.effect_buckets import for_family
+from .python_replay.effect_buckets import action_section, for_family
 from .llm_replay.event_family import digest, group_evidence, partition
 from .llm_replay.group_refinement import CountedFactory
-from .llm_replay.synthesize_skills import load_l1
+from .python_replay.synthesize_skills import load_l1
 
 
 def read(path):
@@ -39,21 +39,25 @@ def run_library(inputs, instance, args, factory, version, refiner):
     """Build the same event library with the selected record verification protocol."""
     data = for_family(read(args.buckets), inputs.family)
     allowed = {inputs.training_id(row) for row in inputs.training(instance)}
-    cases = {row['case'] for parent in data['instances'][instance]['buckets']
+    section = action_section(data, instance)
+    cases = {row['case'] for parent in section['buckets']
              for leaf in parent['event_buckets'] for row in leaf['members']}
+    cases.update(row['case'] for row in section.get('completion_steps', []))
+    cases.update(row['case'] for row in section.get('protocol_steps', []))
     if not cases or not cases <= allowed:
         raise ValueError(f'Input buckets must contain only training cases: unexpected {sorted(cases - allowed)}')
     folder = args.output / 'L2' / inputs.family / instance
     manifest = folder / 'manifest.json'
     if folder.exists() and any(folder.iterdir()) and not manifest.exists():
         raise ValueError('Use a separate output directory for event-conditioned L2')
-    rows = load_l1(inputs, instance, args, factory, inputs.family)
-    cards, _, records = baseline.prepare(rows, data, instance)
-    groups = partition(cards, records)
+    rows = load_l1(inputs, instance, args, factory, inputs.family, data)
+    cards, evidence, records = baseline.prepare(rows, data, instance)
+    outcomes = evidence.get('case_outcomes', [])
+    groups = [] if outcomes and not cards else partition(cards, records)
     index = [dict(event_family=g.key, directory=g.directory, bucket_ids=[c['bucket_id'] for c in g.cards],
                   record_ids=[r['record_id'] for r in g.records]) for g in groups]
     signature = digest([version, inputs.family, instance, data.get('schema'), cards, records, inputs.pyramid_context,
-                        args.max_reflections, sorted(allowed), index])
+                        args.max_reflections, sorted(allowed), index] + ([outcomes] if outcomes else []))
     if manifest.exists() and read(manifest)['input_sha256'] != signature:
         raise ValueError('Changed library inputs require a fresh output directory')
     folder.mkdir(parents=True, exist_ok=True)
@@ -67,7 +71,14 @@ def run_library(inputs, instance, args, factory, version, refiner):
     for group in groups:
         current = folder / group.directory
         counted = CountedFactory(factory)
-        best = refiner(inputs, instance, group.cards, group_evidence(group), group.records, data.get('schema'),
+        proposal = group_evidence(group)
+        related = outcomes
+        if section.get('protocol_steps'):
+            group_cases = {record['source']['case'] for record in group.records}
+            related = [outcome for outcome in outcomes if outcome['case'] in group_cases]
+        if related:
+            proposal['case_outcomes'] = related
+        best = refiner(inputs, instance, group.cards, proposal, group.records, data.get('schema'),
                        current, counted, args.workers, args.max_reflections, family=group.key)
         report = read(current / 'selection.json')
         cost = usage(current, counted)

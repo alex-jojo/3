@@ -67,6 +67,23 @@ python -m unittest algorithm.skillstate.llm_replay.test_replay
 
 ## Event-conditioned L2 library
 
+For interactive GB, PR, MR and OL tasks, the action groups are `pack`, `inspect`,
+`set_device` and `write_section`, respectively. Bucket files retain the public
+closing steps under `completion_steps` on each instance. New L1 prompts include
+the outcomes of their members' training cases. L2 proposals and reflections
+receive the instance's case outcomes, including cases that ended immediately.
+Replay counts cover the grouped actions. When reusing an older bucket file or
+L1 library, the loader skips closing-action cards and preserves the IDs of the
+retained cards.
+
+Dependency tasks keep public protocol receipts as evidence for the processing
+actions in the same work order. CU skips inspection and installation submission.
+FP skips inspection and publication. Grouped-ledger R also skips aggregation,
+whose input and output are public. W skips inspection and local output
+handoffs. Product acceptance and delivery remain learnable. When an archived W
+card combines local handoffs and product orders, only the affected card is
+regenerated from the retained records under `L1-rebuilt`.
+
 `algorithm.skillstate.llm_replay.synthesize_event_l2` uses the same bucket and L1
 formats as the global entry point. From the repository root in the installed
 benchmark environment, run GB01 with an existing Qwen3-8B vLLM service. Set

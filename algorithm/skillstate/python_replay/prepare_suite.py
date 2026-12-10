@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from .bucket_skills import build_tasks, dump
-from .effect_buckets import group, observed_effect
+from .effect_buckets import action_section, group, observed_effect
 from .python_triples import catalog, run
 from .task_effects import TRANSFORMS
 
@@ -14,9 +14,13 @@ from .task_effects import TRANSFORMS
 def audit(rows, data, instance, count):
     tasks = build_tasks(data, instance)
     members = [m for task in tasks for m in task["evidence"]]
+    section = action_section(data, instance)
+    completions = section.get("completion_steps", [])
+    protocol = section.get("protocol_steps", [])
     expected = {(r["case"], r["action_id"]) for r in rows}
-    actual = {(r["case"], r["action_id"]) for r in members}
-    if len({r["case"] for r in rows}) != 20 or len(actual) != count or actual != expected:
+    actual = {(r["case"], r["action_id"]) for r in (*members, *completions, *protocol)}
+    if (len({r["case"] for r in rows}) != 20 or len(members) + len(completions) + len(protocol) != count
+            or len(actual) != count or actual != expected):
         raise ValueError(f"Incomplete training coverage for {instance}")
     channels = Counter(dict.fromkeys(("state", "observations", "feedback", "any"), 0))
     missing, unmapped = Counter(), Counter()
@@ -42,7 +46,9 @@ def audit(rows, data, instance, count):
             target_counts[k] += len(task["evidence"])
     return {"singleton_buckets": sum(len(t["evidence"]) == 1 for t in tasks),
             "cross_case_buckets": sum(len({m["case"] for m in t["evidence"]}) > 1 for t in tasks),
-            "verifiable_task_effects": dict(target_counts), "cases": 20, "actions": count, "buckets": len(tasks), "verifiable_actions": dict(channels),
+            "verifiable_task_effects": dict(target_counts), "cases": 20, "actions": count, "buckets": len(tasks),
+            "bucketed_actions": len(members), "completion_steps": len(completions), "protocol_steps": len(protocol),
+            "verifiable_actions": dict(channels),
             "missing_state_fields": dict(missing), "unmapped_paths": dict(unmapped)}
 
 

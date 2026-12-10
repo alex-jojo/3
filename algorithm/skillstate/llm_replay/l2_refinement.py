@@ -57,13 +57,15 @@ def restore_exact_events(previous, current, cards, records):
     return {**hybrid, **report["counts"], "policy": policy, "report": report}
 
 
-def reflection_payload(inputs, instance, policy, report, cards, model, summary, regressions, instruction):
+def reflection_payload(inputs, instance, policy, report, cards, model, summary, regressions, instruction, outcomes=()):
     lost = {key for entry in regressions for key in entry["lost_records"]}
     failures = [row for row in report["records"] if row["verdict"] != "support"]
     failures.sort(key=lambda r: (r["record_id"] not in lost, r["verdict"] != "conflict"))
     payload = {"candidate": policy, "verification_counts": report["counts"], "verification_by_event": summary,
                "rule_counts": report["rule_counts"], "support_regressions": regressions, "failures": [],
                "trajectories": {}, "l1_cards": cards, "deferred_record_ids": [r["record_id"] for r in failures]}
+    if outcomes:
+        payload["case_outcomes"] = outcomes
     for row in failures:
         case = row["source"]["case"]
         trial = {**payload, "failures": [*payload["failures"], row],
@@ -88,6 +90,10 @@ def refine_group(inputs, instance, cards, evidence, records, bucket_schema, fold
               baseline.scoped_policy_schema(cards, scope_keys=("tool", "name", "action", "op")))
     validate = lambda value: baseline.validate_policy(baseline.scope_candidate_priorities(value), cards)
     proposal, reflection = baseline.PROPOSE, REFLECT
+    outcomes = evidence.get("case_outcomes", [])
+    if outcomes:
+        proposal += "\n" + baseline.outcome_instruction(outcomes)
+        reflection += "\n" + baseline.outcome_instruction(outcomes)
     if bucket_schema in PUBLIC_SCHEMAS:
         instructions = ("\nUse opening facts and the recorded pre-action state. State paths use zero-based JSON "
                         "Pointers. Predict supported channels independently. Missing fields are unknown.")
@@ -157,10 +163,10 @@ def refine_group(inputs, instance, cards, evidence, records, bucket_schema, fold
         model = factory(current / "count")
         if family is None:
             payload = reflection_payload(inputs, instance, checked_policy, report, cards, model,
-                                         summary, regressions, reflection)
+                                         summary, regressions, reflection, outcomes)
         else:
             payload = grouped.reflection_evidence(inputs.pyramid_context, checked_policy, report, cards,
-                                                   model, summary, regressions, reflection, family)
+                                                   model, summary, regressions, reflection, family, outcomes)
             dump(current / "reflection-input.json", payload)
         prompt = baseline.messages(inputs.pyramid_context, reflection, payload)
     alternatives = []

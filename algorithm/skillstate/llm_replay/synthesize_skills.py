@@ -4,23 +4,9 @@ import json
 import sys
 from pathlib import Path
 
-from ..python_replay.bucket_skills import dump, generate_instance
-from ..python_replay.synthesize_skills import MODEL, model_factory
+from ..python_replay.bucket_skills import dump
+from ..python_replay.synthesize_skills import MODEL, load_l1, model_factory
 from ..python_replay.task_effects import PUBLIC_SCHEMAS
-
-
-def load_l1(inputs, instance, args, factory, scope):
-    l1_root = args.l1_root or args.output / "L1" / scope
-    if args.l1_root is None:
-        for retry in range(3):
-            try:
-                generate_instance(inputs, instance, args.buckets, l1_root, args.workers, factory, args.gpu, MODEL)
-                break
-            except RuntimeError as exc:
-                if retry == 2 or not str(exc).startswith("Some buckets are incomplete"):
-                    raise
-                print(instance, "retrying incomplete L1 buckets", flush=True)
-    return json.loads((l1_root / instance / "skills.json").read_bytes())
 
 
 def run_instance(inputs, instance, args, factory):
@@ -28,7 +14,7 @@ def run_instance(inputs, instance, args, factory):
     from ..python_replay.effect_buckets import for_family
     data = for_family(json.loads(args.buckets.read_bytes()), inputs.family)
     scope = inputs.family if data.get("schema") in PUBLIC_SCHEMAS else ""
-    rows = load_l1(inputs, instance, args, factory, scope)
+    rows = load_l1(inputs, instance, args, factory, scope, data)
     folder = args.output / "L2" / scope / instance
     refine(inputs, instance, rows, data, folder,
            factory, args.workers, args.max_reflections)

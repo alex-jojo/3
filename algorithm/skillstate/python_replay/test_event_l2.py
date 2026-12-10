@@ -34,6 +34,7 @@ class PythonEventLibraryTests(unittest.TestCase):
             phase = metadata['phase']
             calls[phase] += 1
             if phase == 'verification':
+                self.assertNotIn('case_outcomes', payload)
                 self.assertNotIn('record', payload)
                 self.assertNotIn('effect', payload)
                 self.assertNotIn('observed', payload)
@@ -41,6 +42,8 @@ class PythonEventLibraryTests(unittest.TestCase):
                               else 'no', 'reason': 'Checked the pre-action work order.'}
                         for rid, r in payload['rules'].items()}
             tool = payload['event_family'].split(':')[1]
+            self.assertEqual(tool, 'pack')
+            self.assertEqual({r['case'] for r in payload['case_outcomes']}, {'ordinary', 'fragile'})
             evidence = payload.get('buckets', payload.get('l1_cards'))
             self.assertTrue(all(card['event']['tool'] == tool for card in evidence))
             if phase == 'reflection':
@@ -65,11 +68,11 @@ class PythonEventLibraryTests(unittest.TestCase):
             (args.l1_root / 'GB01').mkdir(parents=True)
             (args.l1_root / 'GB01' / 'skills.json').write_text(json.dumps(cards))
             run_instance(inputs, 'GB01', args, lambda _: Model(reply))
-            self.assertEqual(calls, {'propose': 2, 'verification': 6, 'reflection': 1})
+            self.assertEqual(calls, {'propose': 1, 'verification': 4, 'reflection': 1})
             lib = args.output / 'L2/multi_select/GB01'
             manifest = read(lib / 'manifest.json')
             self.assertEqual(manifest['algorithm'], EVENT_PROTOCOL)
-            self.assertEqual([e['selected_round'] for e in manifest['selections']], [1, 0])
+            self.assertEqual([e['selected_round'] for e in manifest['selections']], [1])
             l1 = (lib / 'L1_LIBRARY.md').read_text()
             self.assertTrue(all(c['skill'] in l1 for c in cards))
             pack = lib / manifest['selections'][0]['directory']

@@ -132,12 +132,12 @@ class ReplayTests(unittest.TestCase):
     def test_all_pairs_and_resume_through_synthesis(self):
         source = {"instance": "GB01", "case": "H1", "action_id": "step/1", "condition": {"gift_wrap": True},
                   "event": {"tool": "pack"}, "outcome": {"reward": 1}, "refs": {}, "missing_outcome_fields": []}
-        data = group([source, {**source, "action_id": "step/2", "event": {"tool": "seal"}}])
+        data = group([source, {**source, "action_id": "step/2", "event": {"tool": "second_action"}}])
         rows = [{"bucket": bucket,
                  "skill": f"The {bucket['event']['tool']} action earned one point.", "condition_ids": []}
                 for bucket in build_tasks(data, "GB01")]
         calls = []
-        policy = {"rules": [rule("R1"), {**rule("R2", "seal"), "supporting_buckets": ["GB01-002"]}],
+        policy = {"rules": [rule("R1"), {**rule("R2", "second_action"), "supporting_buckets": ["GB01-002"]}],
                   "unresolved": []}
 
         def reply(payload, metadata):

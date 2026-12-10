@@ -5,9 +5,11 @@ import unittest
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from ..python_replay.bucket_skills import build_tasks
 from ..python_replay.effect_buckets import group as make_buckets
+from ..python_replay.public_steps import extract_steps
 from .event_family import Group, event_family, group_evidence, partition
 from .group_refinement import pair_regressions
 from .synthesize_event_l2 import read, run_instance, usage, CountedFactory
@@ -15,6 +17,61 @@ from .test_replay import Model, answer, rule
 
 
 class FamilyTests(unittest.TestCase):
+    def test_completion_evidence_through_fresh_and_archived_l1(self):
+        for instance, action, closing in [('GB01', 'pack', 'seal'), ('PR01', 'inspect', 'submit_report'),
+                                          ('MR01', 'set_device', 'ready'), ('OL01', 'write_section', 'submit')]:
+            steps = list(extract_steps('multi_select', instance, 'A', {
+                'step/1': {'action': {'tool': action}, 'reward': 1},
+                'step/2': {'action': {'tool': closing}, 'reward': 0}, 'task_success': True}))
+            steps += list(extract_steps('multi_select', instance, 'B', {
+                'step/1': {'action': {'tool': closing}, 'reward': 0}, 'task_success': False}))
+            # Reproduce a pre-change public bucket file and its original L1 card IDs.
+            with patch.dict('algorithm.skillstate.python_replay.effect_buckets.COMPLETION_TOOLS', clear=True):
+                archived = make_buckets(steps)
+                old_cards = [{'bucket': b, 'skill': 'Archived ' + b['id']} for b in build_tasks(archived, instance)]
+            for reuse in (False, True):
+                with self.subTest(instance=instance, reuse=reuse), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    args = SimpleNamespace(buckets=root / 'inputs.json', output=root / 'out', workers=1, gpu=0,
+                                           l1_root=root / 'archive' if reuse else None, max_reflections=1)
+                    args.buckets.write_text(json.dumps(archived if reuse else make_buckets(steps)))
+                    if reuse:
+                        (args.l1_root / instance).mkdir(parents=True)
+                        (args.l1_root / instance / 'skills.json').write_text(json.dumps(old_cards))
+                    inputs = SimpleNamespace(family='multi_select', pyramid_context='Public task instructions',
+                                             training=lambda _: ['A', 'B'], training_id=str)
+                    phases = Counter()
+
+                    def reply(payload, meta):
+                        phase = meta['phase']
+                        phases[phase] += 1
+                        if phase == 'bucket_skill':
+                            self.assertEqual(payload['event']['tool'], action)
+                            self.assertEqual([r['case'] for r in payload['case_outcomes']], ['A'])
+                            return {'skill': 'Observed the selected action.'}
+                        if phase == 'verification':
+                            self.assertNotIn('case_outcomes', payload)
+                            self.assertEqual(payload['record']['event']['tool'], action)
+                            self.assertNotIn('terminal.task_success', json.dumps(payload['record']))
+                            return {**answer('R1', 'conflict'), 'applies': 'yes'}
+                        self.assertEqual(payload['event_family'], 'tool:' + action)
+                        self.assertEqual([(r['case'], r['feedback']['terminal.task_success'])
+                                          for r in payload['case_outcomes']], [('A', True), ('B', False)])
+                        card, = payload.get('buckets', payload.get('l1_cards'))
+                        return {'rules': [{**rule('R1', action), 'result': {'fixed': card['effect']},
+                                           'supporting_buckets': [card['bucket_id']]}],
+                                'unresolved': []}
+
+                    run_instance(inputs, instance, args, lambda _: Model(reply))
+                    manifest = read(args.output / 'L2' / 'multi_select' / instance / 'manifest.json')
+                    group, = manifest['groups']
+                    self.assertEqual((group['event_family'], group['record_ids']), ('tool:' + action, ['A/step/1']))
+                    self.assertEqual(phases['bucket_skill'], int(not reuse))
+                    self.assertEqual((phases['propose'], phases['reflection']), (1, 1))
+                    inputs.training = lambda _: ['A']
+                    with self.assertRaisesRegex(ValueError, 'only training cases'):
+                        run_instance(inputs, instance, args, lambda _: Model(self.fail))
+
     def test_keys_and_paths(self):
         for key in ('tool', 'name', 'action', 'op'):
             self.assertEqual(event_family({key: 'pack', 'arg': 1}), f'{key}:pack')
@@ -27,6 +84,77 @@ class FamilyTests(unittest.TestCase):
         self.assertTrue(event_family({'op': {'arg': 1}}).startswith('exact:'))
         self.assertNotEqual(event_family(a), event_family({'w': 0, 'v': 2}))
         self.assertRegex(Group('tool:../A:B').directory, r'^[a-z0-9-]+$')
+
+    def test_dependency_protocol_actions_are_scoped_by_family_and_work_order(self):
+        for iid, names, kept in [
+            ('R01', ['inspect', 'aggregate', 'map_lines', 'publish'], ['map_lines']),
+            ('CU01', ['inspect', 'install_runtime', 'submit_installation'], ['install_runtime']),
+            ('FP01', ['inspect', 'cut_openings', 'publish'], ['cut_openings']),
+            ('W01', ['inspect', 'deliver', 'finish_work_order'], ['deliver', 'finish_work_order']),
+        ]:
+            with self.subTest(instance=iid):
+                events = {f'step/{i}': {'action': {'name': name}, 'observation': {'work_order_ended': False}}
+                          for i, name in enumerate(names, 1)}
+                steps = list(extract_steps('dependency', iid, 'case', events))
+                section = make_buckets(steps)['instances'][iid]
+                self.assertCountEqual([r['event']['name'] for r in section['protocol_steps']], set(names) - set(kept))
+                self.assertCountEqual([leaf['event']['name'] for b in section['buckets'] for leaf in b['event_buckets']], kept)
+        rail = list(extract_steps('state_prediction', 'R01', 'rail', {
+            'step/1': {'before': ['AB'], 'action': {'key': 'K1'}, 'after': ['BC']}}))
+        self.assertNotIn('protocol_steps', make_buckets(rail)['instances']['R01'])
+
+    def test_workshop_mixed_archive_rebuilds_only_the_product_card(self):
+        steps = []
+        for case, target, submission in [('local', 'output:form_core', 'finish_work_order'),
+                                         ('product', 'product-test', 'finish_work_order'),
+                                         ('delivery', 'delivered', 'deliver')]:
+            steps.extend(extract_steps('dependency', 'W01', case, {
+                'initial': {'required_output': target},
+                'step/1': {'action': {'name': 'inspect'}, 'observation': {'observation': {'available_outputs': []}}},
+                'step/2': {'action': {'name': 'form_core'}, 'observation': {
+                    'observation': {'available_outputs': ['output:form_core']}}},
+                'step/3': {'action': {'name': submission}, 'observation': {'work_order_ended': True}},
+                'terminal': {'task_success': True, 'correct_submission': True}}))
+        with patch('algorithm.skillstate.python_replay.effect_buckets.evidence_channel', return_value=None):
+            archive = make_buckets(steps)
+            cards = [{'bucket': b, 'skill': 'Archived ' + b['id']} for b in build_tasks(archive, 'W01')]
+        rebuilt = []
+        proposed = set()
+
+        def reply(payload, meta):
+            if meta['phase'] == 'bucket_skill':
+                rebuilt.append(payload['event']['name'])
+                self.assertEqual([r['case'] for r in payload['evidence']], ['product'])
+                return {'skill': 'The product handoff was accepted.'}
+            if meta['phase'] == 'verification':
+                self.assertNotIn('case_outcomes', payload)
+                return {**answer('R1', 'support'), 'applies': 'yes'}
+            action = payload['event_family']
+            proposed.add(action)
+            outcomes = payload['case_outcomes']
+            self.assertTrue(all(r['kind'] == 'protocol_receipt' for r in outcomes))
+            if action == 'name:finish_work_order':
+                self.assertEqual([(r['case'], r['event']['name']) for r in outcomes], [('product', 'inspect')])
+            if action == 'name:form_core':
+                self.assertIn(('local', 'finish_work_order'), [(r['case'], r['event']['name']) for r in outcomes])
+            card = payload['buckets'][0]
+            return {'rules': [{**rule('R1'), 'event': card['event'], 'result': {'fixed': card['effect']},
+                               'supporting_buckets': [card['bucket_id']]}], 'unresolved': []}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = SimpleNamespace(buckets=root / 'inputs.json', output=root / 'out', l1_root=root / 'archive',
+                                   workers=1, gpu=0, max_reflections=0)
+            args.buckets.write_text(json.dumps(archive))
+            (args.l1_root / 'W01').mkdir(parents=True)
+            saved = args.l1_root / 'W01' / 'skills.json'
+            saved.write_text(json.dumps(cards))
+            inputs = SimpleNamespace(family='dependency', pyramid_context='Public workshop protocol',
+                                     training=lambda _: ['local', 'product', 'delivery'], training_id=str)
+            run_instance(inputs, 'W01', args, lambda _: Model(reply))
+            self.assertEqual(rebuilt, ['finish_work_order'])
+            self.assertEqual(proposed, {'name:form_core', 'name:deliver', 'name:finish_work_order'})
+            self.assertEqual(read(saved), cards)
 
     def test_semantic_records_keep_concrete_actions(self):
         event = {'tool': 'pack'}
@@ -68,7 +196,7 @@ class FamilyTests(unittest.TestCase):
         source = {'instance': 'GB01', 'case': 'H1', 'condition': {'gift_wrap': True}, 'refs': {},
                   'terminal_result': {'later_secret': 911}, 'missing_outcome_fields': []}
         data = make_buckets([{**source, 'action_id': str(i), 'event': {'tool': tool}, 'outcome': {'reward': score}}
-                             for i, (tool, score) in enumerate([('pack', 1), ('pack', 0), ('seal', 1)])])
+                             for i, (tool, score) in enumerate([('pack', 1), ('pack', 0), ('second_action', 1)])])
         cards = [{'bucket': b, 'skill': 'Observed ' + b['id'], 'condition_ids': []} for b in build_tasks(data, 'GB01')]
         calls, produced = Counter(), {}
         def reply(payload, meta):
