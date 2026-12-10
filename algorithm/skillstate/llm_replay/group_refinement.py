@@ -9,7 +9,7 @@ from ..python_replay import l2_refinement as baseline
 from .event_family import digest, event_family
 from .replay import historical_evidence
 
-VERSION = 'event_conditioned_llm_v1'
+VERSION = 'event_conditioned_llm_v2_prefilter'
 SCOPE = """Write a complete policy for the indicated event family. Use the concrete arguments
 and all supplied L1 cards. Contrast outcomes for the same action, naming the particular
 observed channel that supports or contradicts a claim. Different effects can support the

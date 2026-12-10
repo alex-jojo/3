@@ -81,8 +81,12 @@ python -m algorithm.skillstate.llm_replay.synthesize_event_l2 GB01 \
 Omit `--l1-root` to generate L1 cards. The input cases must belong to the
 published training split. Each proposal sees the group's L1 texts and all its
 pre-action state, event, and effect triples, with multiplicities. Semantic
-buckets group by the task event and retain the concrete actions. Each rule is
-judged against every action in its group. Reflections receive action-local
+buckets group by the task event and retain the concrete actions. Every rule/action pair appears in the report. The event-conditioned run records a clear
+literal action or argument mismatch as `unknown` with `source: literal_event_prefilter`.
+A single LLM call checks applicability and outcome for each remaining pair, including
+wildcards, ambiguous bindings and normalized events that differ from the raw action.
+`verification.json` records the logical pair count, prefiltered unknowns and model pairs
+under `replay_pairs`. Use a fresh output directory when switching from exhaustive replay. Reflections receive action-local
 failure evidence and changes in support for each rule and record. Set
 `--max-reflections 0` for one proposal and its replay, or use the default of three
 reflections. The highest record support wins, followed by fewest conflicts and

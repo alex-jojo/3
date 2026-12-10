@@ -1,6 +1,7 @@
 """Judge each candidate rule against every recorded public training action."""
 import hashlib
 import json
+import re
 from concurrent.futures import ThreadPoolExecutor
 from itertools import product
 
@@ -31,6 +32,48 @@ Do not repair the rule, infer hidden facts or treat compatible but inconclusive
 feedback as support. Return one JSON object with rule_id, verdict and reason."""
 
 
+FILTERED_PROTOCOL = "event_literal_prefilter_v2"
+FILTERED_JUDGE = JUDGE + """
+First decide whether the event and the pre-action facts establish applicability.
+If the event differs or the condition is false or undecidable, return unknown now.
+Only for an applicable rule, compare its prediction with the observed outcome."""
+
+
+def literal_mismatch(scope, record):
+    """Return a reason only for unambiguous concrete action fields on both sides."""
+    event = record["source"].get("event")
+    if not isinstance(scope, dict) or not isinstance(event, dict) or record.get("task_event", event) != event:
+        return None
+    selectors = [k for k in ("tool", "name", "action", "op") if k in scope or k in event]
+    if len(selectors) != 1 or set(scope) - {selectors[0], "arguments"}:
+        return None
+    key = selectors[0]
+
+    def token(value):
+        return (isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]+", value)
+                and value.lower() not in {"any", "unknown", "unspecified", "none", "null"})
+
+    if not token(scope.get(key)) or not token(event.get(key)):
+        return None
+    args = scope.get("arguments", {})
+    observed = event.get("arguments", {})
+    if not isinstance(args, dict) or not isinstance(observed, dict):
+        return None
+    # Leave wildcard, missing, nested, and type-ambiguous bindings to the judge.
+    for name, expected in args.items():
+        actual = observed.get(name)
+        if type(actual) is not type(expected):
+            return None
+        if type(expected) not in (bool, int) and not (token(expected) and token(actual)):
+            return None
+    if scope[key] != event[key]:
+        return f"Action mismatch: expected {scope[key]!r}, recorded {event[key]!r}."
+    for name, expected in args.items():
+        if expected != observed[name]:
+            return f"Argument {name!r} mismatch: expected {expected!r}, recorded {observed[name]!r}."
+    return None
+
+
 def historical_evidence(record):
     source = record["source"]
     observed = {k: source[k] for k in (
@@ -48,7 +91,7 @@ def historical_evidence(record):
     return history
 
 
-def verify(context, policy, records, factory, folder, instance, workers):
+def verify(context, policy, records, factory, folder, instance, workers, *, prefilter=False):
     rules = policy["rules"]
     rule_ids = [rule["id"] for rule in rules]
     if len(set(rule_ids)) != len(rules) or len({r["record_id"] for r in records}) != len(records):
@@ -57,6 +100,10 @@ def verify(context, policy, records, factory, folder, instance, workers):
     def judge(pair):
         record, rule = pair
         rid = rule["id"]
+        reason = literal_mismatch(rule["event"], record) if prefilter else None
+        if reason:
+            return record["record_id"], {"rule_id": rid, "verdict": "unknown", "reason": reason,
+                                         "source": "literal_event_prefilter"}
         payload = {"rule": {"rule_id": rid, "condition": rule["when"], "event": rule["event"],
                             "outcome": rule["result"]}, "record": historical_evidence(record)}
         schema = object_schema({"rule_id": {"const": rid}, "verdict": {"enum": list(LABELS)},
@@ -69,7 +116,7 @@ def verify(context, policy, records, factory, folder, instance, workers):
         # non-whitespace reasons locally and identifies compatible saved judgments.
         wire_properties = {**schema["properties"], "reason": {"type": "string", "minLength": 1}}
         wire_schema = {**schema, "properties": wire_properties}
-        answer = request(factory, path, messages(context, JUDGE, payload), schema, lambda x: x, metadata,
+        answer = request(factory, path, messages(context, FILTERED_JUDGE if prefilter else JUDGE, payload), schema, lambda x: x, metadata,
                          replay_wire_schema=wire_schema)
         return record["record_id"], answer
 
@@ -77,7 +124,12 @@ def verify(context, policy, records, factory, folder, instance, workers):
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for record_id, answer in pool.map(judge, product(records, rules)):
             assessments[record_id].append(answer)
-    return summarize(records, rule_ids, assessments)
+    report = summarize(records, rule_ids, assessments)
+    if prefilter:
+        total = len(records) * len(rules)
+        skipped = sum(a.get("source") == "literal_event_prefilter" for row in assessments.values() for a in row)
+        report["replay_pairs"] = {"total": total, "prefiltered_unknown": skipped, "model_pairs": total - skipped}
+    return report
 
 
 def summarize(records, rule_ids, assessments):

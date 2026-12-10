@@ -5,7 +5,7 @@ import json
 from ..python_replay.bucket_skills import dump
 from ..python_replay import l2_refinement as baseline
 from ..python_replay.task_effects import DELTA_INSTRUCTION, PUBLIC_SCHEMAS, SEMANTIC_SCHEMA, SEMANTIC_SCHEMAS
-from .replay import JUDGE, summarize, verify
+from .replay import FILTERED_JUDGE, FILTERED_PROTOCOL, JUDGE, summarize, verify
 
 
 PROTOCOL = "direct_llm_rule_record_v1"
@@ -102,12 +102,14 @@ def refine_group(inputs, instance, cards, evidence, records, bucket_schema, fold
     if not 0 <= max_reflections <= 3:
         raise ValueError("At most three reflection rounds are supported")
     folder.mkdir(parents=True, exist_ok=True)
-    signature = hashlib.sha256(json.dumps([PROTOCOL, JUDGE, REFLECT, bucket_schema, cards, evidence, records, inputs.pyramid_context, max_reflections],
+    protocol, judge = (FILTERED_PROTOCOL, FILTERED_JUDGE) if family is not None else (PROTOCOL, JUDGE)
+    signature = hashlib.sha256(json.dumps([protocol, judge, REFLECT, bucket_schema, cards, evidence, records, inputs.pyramid_context, max_reflections],
                                         sort_keys=True).encode()).hexdigest()
     if family is not None:
         from . import group_refinement as grouped
         proposal += "\n" + grouped.SCOPE
         reflection = reflection.replace(" and the original public evidence", " and the action-local evidence") + "\n" + grouped.SCOPE
+        reflection = reflection.replace("independent LLM verdicts", "per-pair verdicts (explicit action mismatches are prefiltered as unknown)")
         validate = grouped.candidate_validator(family, cards, schema)
         signature = grouped.signature(signature, family, proposal, reflection, schema, factory, folder)
     manifest = folder / "refinement.json"
@@ -115,7 +117,7 @@ def refine_group(inputs, instance, cards, evidence, records, bucket_schema, fold
         raise ValueError("Use a fresh output directory for changed refinement inputs")
     if (folder / "SKILL.md").exists() and not manifest.exists():
         raise ValueError("Use a fresh output directory for the refinement workflow")
-    dump(manifest, {"input_sha256": signature, "verification_protocol": PROTOCOL, "max_reflections": max_reflections,
+    dump(manifest, {"input_sha256": signature, "verification_protocol": protocol, "max_reflections": max_reflections,
                     "proposal_evidence_format": "unique_pre_action_states_with_l1_skills_v2",
                     "record_count": len(records), "selection": ["support descending", "conflict ascending", "round ascending"]})
     prompt = baseline.messages(inputs.pyramid_context, proposal + "\n\n" + baseline.STATE_EVIDENCE, evidence, compact=True)
@@ -135,7 +137,8 @@ def refine_group(inputs, instance, cards, evidence, records, bucket_schema, fold
             print(instance, "rejected round", round_id, str(exc), flush=True)
             break
         dump(current / "candidate.json", policy)
-        report = verify(inputs.pyramid_context, policy, records, factory, current / "replay", instance, workers)
+        report = verify(inputs.pyramid_context, policy, records, factory, current / "replay", instance, workers,
+                        prefilter=family is not None)
         dump(current / "verification.json", report)
         summary = baseline.verification_by_event(report)
         checked_policy = baseline.verified_policy(policy, summary) if family is None else policy

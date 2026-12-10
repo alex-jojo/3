@@ -9,7 +9,7 @@ from ..python_replay.bucket_skills import build_tasks
 from ..python_replay.effect_buckets import group
 from ..python_replay.public_steps import extract_steps
 from .l2_refinement import restore_exact_events, support_regressions
-from .replay import historical_evidence, summarize, verify
+from .replay import historical_evidence, literal_mismatch, summarize, verify
 from .synthesize_skills import run_instance
 
 
@@ -39,6 +39,33 @@ class Model:
 
 
 class ReplayTests(unittest.TestCase):
+    def test_prefilter_skips_only_definite_mismatches_and_resumes(self):
+        def pack(item):
+            return {"tool": "pack", "arguments": {"item": item}}
+
+        record = {"record_id": "H1", "source": {"case": "H1", "event": pack("d")}, "condition": {}, "effect": {}}
+        rules = [{**rule(rid), "event": pack(item)} for rid, item in (("A", "e"), ("B", "d"), ("C", "*"))]
+        calls = []
+
+        def reply(payload, metadata):
+            calls.append(metadata["rule_id"])
+            return answer(metadata["rule_id"], "conflict")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            args = ("", {"rules": rules}, [record])
+            folder = Path(tmp)
+            report = verify(*args, lambda _: Model(reply), folder, "GB01", 2, prefilter=True)
+            self.assertCountEqual(calls, ["B", "C"])
+            self.assertEqual(report["replay_pairs"], {"total": 3, "prefiltered_unknown": 1, "model_pairs": 2})
+            self.assertEqual(report["records"][0]["assessments"][0]["source"], "literal_event_prefilter")
+            self.assertEqual(report["rule_counts"]["A"]["unknown"], 1)
+            self.assertEqual(report["counts"]["conflict"], 1)
+            self.assertEqual(report, verify(*args, self.fail, folder, "GB01", 1, prefilter=True))
+        for scope in (pack("*"), pack("$item"), pack(None), pack(["e"]), pack(True), pack("d"),
+                      {"tool": "pack", "arguments": {"absent": "anything"}}):
+            self.assertIsNone(literal_mismatch(scope, record))
+        self.assertIsNone(literal_mismatch(pack("e"), {**record, "task_event": pack("abstract")}))
+
     def test_public_semantic_buckets_through_fresh_l1_and_direct_replay(self):
         source = list(extract_steps("multi_select", "OL01", "H1", {
             "work_order": {"reference": {"contact": "Ann"}},
