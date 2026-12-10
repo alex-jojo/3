@@ -1,6 +1,8 @@
 """Package event-conditioned policies using the requested replay protocol."""
 import json
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 
 from .python_replay import l2_refinement as baseline
 from .python_replay.bucket_skills import dump
@@ -35,7 +37,7 @@ def usage(folder, counted):
     return dict(**totals, requests_by_phase=phases, cache_hits_this_invocation=dict(counted.cache_hits))
 
 
-def run_library(inputs, instance, args, factory, version, refiner):
+def run_library(inputs, instance, args, factory, version, refiner, *, partitioner=partition, parallel_actions=False):
     """Build the same event library with the selected record verification protocol."""
     data = for_family(read(args.buckets), inputs.family)
     allowed = {inputs.training_id(row) for row in inputs.training(instance)}
@@ -53,7 +55,7 @@ def run_library(inputs, instance, args, factory, version, refiner):
     rows = load_l1(inputs, instance, args, factory, inputs.family, data)
     cards, evidence, records = baseline.prepare(rows, data, instance)
     outcomes = evidence.get('case_outcomes', [])
-    groups = [] if outcomes and not cards else partition(cards, records)
+    groups = [] if outcomes and not cards else partitioner(cards, records)
     index = [dict(event_family=g.key, directory=g.directory, bucket_ids=[c['bucket_id'] for c in g.cards],
                   record_ids=[r['record_id'] for r in g.records]) for g in groups]
     signature = digest([version, inputs.family, instance, data.get('schema'), cards, records, inputs.pyramid_context,
@@ -67,10 +69,10 @@ def run_library(inputs, instance, args, factory, version, refiner):
     parts = ['# L2 Skill Library\n']
     # A plain L1 library uses precisely the same model-authored cards as the L2 run.
     l1 = ['# L1 Skill Library\n', *(f"## {c['bucket_id']}\n\n{c['skill']}\n" for c in cards)]
-    selected = []
-    for group in groups:
+
+    def build(group, request_pool=None):
         current = folder / group.directory
-        counted = CountedFactory(factory)
+        counted = CountedFactory(factory, request_pool)
         proposal = group_evidence(group)
         related = outcomes
         if section.get('protocol_steps'):
@@ -90,9 +92,20 @@ def run_library(inputs, instance, args, factory, version, refiner):
         policy_source = f"round-{best['round']}/candidate/result.json"
         if read(current / policy_source)['value'] != best['policy']:
             raise ValueError('Selected policy differs from the complete model candidate')
-        selected.append(dict(event_family=group.key, directory=group.directory, selected_round=report['selected_round'],
-                             policy_source=policy_source, rules=len(best['policy']['rules']), **best['report']['counts']))
-        parts.append((current / 'SKILL.md').read_text(encoding='utf-8'))
+        entry = dict(event_family=group.key, directory=group.directory, selected_round=report['selected_round'],
+                     policy_source=policy_source, rules=len(best['policy']['rules']), **best['report']['counts'])
+        if 'operational_policy' in best:
+            entry.update(operational_policy_source='operational-policy.json',
+                         operational_rules=len(best['operational_policy']['rules']))
+        return entry
+
+    if parallel_actions and args.workers > 1 and len(groups) > 1:
+        # Action coordinators may wait for replay. Only the shared request pool invokes the model.
+        with ThreadPoolExecutor(args.workers) as requests, ThreadPoolExecutor(min(args.workers, len(groups))) as actions:
+            selected = list(actions.map(partial(build, request_pool=requests), groups))
+    else:
+        selected = [build(group) for group in groups]
+    parts.extend((folder / entry['directory'] / 'SKILL.md').read_text(encoding='utf-8') for entry in selected)
     for name, text in [('L1_LIBRARY.md', l1), ('SKILL_LIBRARY.md', parts)]:
         target = folder / name
         tmp = target.with_suffix('.tmp')

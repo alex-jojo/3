@@ -67,8 +67,9 @@ python -m unittest algorithm.skillstate.llm_replay.test_replay
 
 ## Event-conditioned L2 library
 
-For interactive GB, PR, MR and OL tasks, the action groups are `pack`, `inspect`,
-`set_device` and `write_section`, respectively. Bucket files retain the public
+The v8 LLM library groups records by the complete recorded action, including its
+arguments. For example, `click(E)` and `click(F)` have separate rules, and all
+recorded states for `click(E)` feed the same rule. Bucket files retain the public
 closing steps under `completion_steps` on each instance. New L1 prompts include
 the outcomes of their members' training cases. L2 proposals and reflections
 receive the instance's case outcomes, including cases that ended immediately.
@@ -97,33 +98,65 @@ python -m algorithm.skillstate.llm_replay.synthesize_event_l2 GB01 \
 
 Omit `--l1-root` to generate L1 cards. The input cases must belong to the
 published training split. Each proposal sees the group's L1 texts and all its
-pre-action state, event, and effect triples, with multiplicities. Semantic
-buckets group by the task event and retain the concrete actions. Every rule/action pair appears in the report. The event-conditioned run records a clear
-literal action or argument mismatch as `unknown` with `source: literal_event_prefilter`.
-A single LLM call checks applicability and outcome for each remaining pair, including
-wildcards, ambiguous bindings and normalized events that differ from the raw action.
-The event-conditioned judge returns `applies` (`yes`, `no`, `unknown`) and `verdict` in
-that call. Record counts use the transitive `overrides` graph. An applicable rule
-shadows lower-priority rules even if its outcome is unknown. If a higher-priority
-rule's applicability is uncertain and could change the decision, the record can be
-`unknown`. Each assessment retains its independent verdict and `overridden_by` for
-diagnosis. Rule counts include shadowed verdicts. Selection uses effective record counts.
-`verification.json` records the logical pair count, prefiltered unknowns and model pairs
-under `replay_pairs`. Use a fresh output directory when switching replay protocols.
-Reflections receive action-local
-failure evidence and changes in support for each rule and record. Set
-`--max-reflections 0` for one proposal and its replay, or use the default of three
-reflections. The highest record support wins, followed by fewest conflicts and
-earliest round. Each family exports one complete model candidate, including its
-own unresolved items.
+pre-action state, event, and effect triples, with multiplicities. When an L1
+bucket normalizes several concrete actions, each action receives the records
+for its own arguments. For dependency tasks, a call addressed to the current work
+order uses a reference to `opening.initial.work_order_id` in the rule. Replay keeps
+each recorded call and its original order ID. Other arguments remain literal.
+Every candidate contains exactly one rule for that action.
+Its branches contain a pre-action condition, a predicted effect and supporting
+bucket IDs. For classification each observed label submission is an action.
+A judge checks the complete rule against one matching triple per logical call.
+The event-conditioned judge returns `applies` (`yes`, `no`, `unknown`) and `effect`
+(`match`, `contradiction`, `unknown`), with a separate reason and record evidence
+pointers for each. The decoder offers separate lists of existing, non-null paths
+in this triple for the two findings. The validator resolves the chosen pointers.
+If the final retry still fails citation validation, the pair is cached as
+`unknown` with the validation error in its reasons and attempt receipt.
+Transport failures and other validation errors follow the usual retry policy. A decisive
+applicability judgment requires action or pre-action evidence. A decisive effect judgment
+requires applicability and outcome evidence. Python derives the pair verdict from these
+findings. Each assessment records the matching branch number, or null for an
+uncovered or ambiguous state. Replay returns unknown when multiple conditions
+hold. Reflections revise the branches of that same action using the replay
+findings, failed triples and regressions. Each revision is replayed on all its
+training triples. The default allows the initial replay and up to three further
+revisions and replays. Set `--max-reflections 0` for the initial replay alone.
+Selection favors the most supported records, then the fewest conflicts, then
+the earliest round. Before publication, a branch with an outstanding counterexample
+retains its condition and its predicted effect is marked unknown. Other branches
+remain usable. Use a fresh output directory when switching protocols.
 
 The instance manifest lists group membership and each selected candidate's
 `round-N/candidate/result.json`. Each group also contains `selected-policy.json`,
-`selected-verification.json`, `SKILL.md` and `cost.json`. Costs report cumulative
+`selected-verification.json`, `operational-policy.json`, `withheld-branches.json`,
+`SKILL.md` and `cost.json`. The operational policy is the one rendered for the solver;
+the withheld-branch receipt records the training record IDs. Costs report cumulative
 API attempts, reported token usage, logical replay pairs, and cache hits in the
 current invocation. Resume with identical inputs and an identical model
 configuration using the same output directory. Give the global baseline a
 separate output directory.
+
+For a full v8 suite, stage public bucket files under `RUN_DIR/inputs/<family>/`
+and any archived L1 cards under `RUN_DIR/l1/<family>/<instance>/skills.json`.
+Generate the dispatcher's `plan.json` with:
+
+```sh
+python -m algorithm.skillstate.llm_replay.prepare_event_suite RUN_DIR
+```
+
+The planner checks all 192 family-qualified instances, counts their v8 action
+groups, and assigns GB01 to the same generation path as the other instances.
+Planning reads public training data and checks held-out coverage without calling
+a model. The 154 dispatcher uses one solver instance at a time with up to twelve
+concurrent cases on physical GPU 0.
+
+For the 154 worker layout, stage this checkout as `RUN_DIR/runtime` and copy
+the Python scripts from [dispatch](dispatch/) into `RUN_DIR`. In the benchmark
+environment, run `python parallel154.py N` from the run directory on each
+assigned generation lane (N = 1–6, Qwen3-8B port 19210 + N). Lane 0 evaluates
+finished libraries using the Qwen3-4B service on port 19230. Each lane writes
+its job receipts under `jobs/<family>/<instance>/`.
 
 The packager concatenates the selected family skills in stable key order. Pass
 the resulting file directly to the shared evaluator. GB01 uses the default

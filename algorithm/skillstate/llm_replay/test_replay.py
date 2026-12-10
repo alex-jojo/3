@@ -23,6 +23,17 @@ def answer(rid, label):
     return {"rule_id": rid, "verdict": label, "reason": "The recorded receipt supplies the evidence."}
 
 
+def finding(payload, verdict, applies="yes"):
+    record = payload["record"]
+    event_key = next(iter(record["event"]))
+    effect = {"support": "match", "conflict": "contradiction", "unknown": "unknown"}[verdict]
+    observed_key = next(iter(record["observed"]), None)
+    return {"rule_id": payload["rule"]["rule_id"], "applies": applies,
+            "applies_evidence": ["/event/" + event_key], "applies_reason": "Compared the event and pre-action facts.",
+            "effect": effect, "effect_evidence": ["/observed/" + observed_key] if observed_key else [],
+            "effect_reason": "Compared the prediction with the recorded outcome."}
+
+
 class Model:
     settings = SimpleNamespace(context_window=32768, extraction_tokens=4096)
 
@@ -39,17 +50,86 @@ class Model:
 
 
 class ReplayTests(unittest.TestCase):
+    def test_citations_are_constrained_to_the_triple_and_exhaustion_is_pair_local(self):
+        base = {"condition": {"opening": {"initial": {"order": {"birthday": False}}},
+                              "a/b~c": [0, None]}, "effect": {},
+                "source": {"case": "H1", "event": {"tool": "pack"}, "feedback": {"reward": 0}}}
+        records = [{**base, "record_id": name} for name in ("bad", "good")]
+        calls = []
+
+        class Judge(Model):
+            def generate(self, prompt, budget, metadata, *, response_format):
+                properties = response_format["json_schema"]["schema"]["properties"]
+                pre = properties["applies_evidence"]["items"]["enum"]
+                post = properties["effect_evidence"]["items"]["enum"]
+                calls.append((metadata["record_id"], pre, post))
+                return super().generate(prompt, budget, metadata)
+
+        def judge(payload, metadata):
+            reply = finding(payload, "support")
+            reply["applies_evidence"] = ["/condition/opening/initial/order/birthday"]
+            reply["effect_evidence"] = ["/observed/feedback/reward"]
+            if metadata["record_id"] == "bad":
+                reply["applies_evidence"] = ["/condition/initial/order/birthday"]
+            return reply
+
+        with tempfile.TemporaryDirectory() as tmp:
+            args = ("", {"rules": [rule("r")]}, records)
+            report = verify(*args, lambda _: Judge(judge), Path(tmp), "GB03", 2, prefilter=True)
+            self.assertCountEqual([rid for rid, _, _ in calls], ["bad"] * 3 + ["good"])
+            for _, pre, post in calls:
+                self.assertIn("/condition/opening/initial/order/birthday", pre)
+                self.assertIn("/condition/a~1b~0c/0", pre)
+                self.assertNotIn("/condition/a~1b~0c/1", pre)
+                self.assertNotIn("/condition/initial/order/birthday", pre)
+                self.assertNotIn("/observed/feedback/reward", pre)
+                self.assertIn("/observed/feedback/reward", post)
+            self.assertEqual(report["counts"], {"support": 1, "conflict": 0, "unknown": 1})
+            pair, = report["records"][0]["assessments"]
+            self.assertIn("Evidence citation failed", pair["reason"])
+            errors = [json.loads(p.read_bytes()) for p in Path(tmp).rglob("error.json")]
+            self.assertEqual(sum(e.get("resolution") == "unverified_evidence" for e in errors), 1)
+            self.assertEqual(report, verify(*args, self.fail, Path(tmp), "GB03", 1, prefilter=True))
+
+    def test_applicable_submit_cannot_use_an_employee_flag_as_outcome_evidence(self):
+        record = {'record_id': 'R08/step/4', 'condition': {'normally_remote': True}, 'effect': {},
+                  'source': {'case': 'R08', 'event': {'tool': 'submit'}, 'observations': {'final_draft': ['a', 'b', 'f']}}}
+        proposed = {**rule('005', 'submit'), 'when': 'Always',
+                    'result': {'derive': 'Submission adds a, b, x and y.'}}
+        replies = []
+        def judge(payload, _):
+            a = finding(payload, 'support')
+            a['applies_evidence'] = ['/event/tool']
+            replies.append(a)
+            if len(replies) == 1:
+                a['effect_evidence'] = ['/condition/normally_remote']
+            elif len(replies) == 2:
+                a['effect_evidence'] = ['/observed/observations/unseen']
+            else:
+                a.update(effect='contradiction', effect_evidence=['/observed/observations/final_draft'],
+                         effect_reason='The final draft lacks both x and y.')
+            return a
+
+        with tempfile.TemporaryDirectory() as tmp:
+            report = verify('', {'rules': [proposed]}, [record], lambda _: Model(judge),
+                            Path(tmp), 'OL01', 1, prefilter=True)
+            self.assertEqual(len(replies), 3)
+            pair, = report['records'][0]['assessments']
+            self.assertEqual((pair['applies'], pair['effect'], pair['verdict']), ('yes', 'contradiction', 'conflict'))
+            self.assertEqual(pair['effect_evidence'], ['/observed/observations/final_draft'])
+
     def test_prefilter_skips_only_definite_mismatches_and_resumes(self):
         def pack(item):
             return {"tool": "pack", "arguments": {"item": item}}
 
-        record = {"record_id": "H1", "source": {"case": "H1", "event": pack("d")}, "condition": {}, "effect": {}}
+        record = {"record_id": "H1", "source": {"case": "H1", "event": pack("d"), "feedback": {"reward": 0}},
+                  "condition": {}, "effect": {}}
         rules = [{**rule(rid), "event": pack(item)} for rid, item in (("A", "e"), ("B", "d"), ("C", "*"))]
         calls = []
 
         def reply(payload, metadata):
             calls.append(metadata["rule_id"])
-            return {**answer(metadata["rule_id"], "conflict"), "applies": "yes"}
+            return finding(payload, "conflict")
 
         with tempfile.TemporaryDirectory() as tmp:
             args = ("", {"rules": rules}, [record])
@@ -76,7 +156,7 @@ class ReplayTests(unittest.TestCase):
             def judge(payload, metadata):
                 rid = metadata["rule_id"]
                 applies, verdict = judgments[rid]
-                return {**answer(rid, verdict), "applies": applies}
+                return finding(payload, verdict, applies)
             with tempfile.TemporaryDirectory() as tmp:
                 return verify("", {"rules": policy}, [row], lambda _: Model(judge), Path(tmp), "GB01", 2,
                               prefilter=True)
@@ -95,6 +175,38 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(report["records"][0]["assessments"][2]["overridden_by"], ["R1"])
         with self.assertRaisesRegex(ValueError, "Only applies=yes"):
             run(rules, {"R1": ("no", "support"), "R2": ("yes", "conflict")})
+
+    def test_single_label_record_requires_an_unambiguous_choice(self):
+        row = {"record_id": "H1", "condition": {"x": True}, "effect": {},
+               "source": {"case": "H1", "event": {"submitted": "A"}, "outcome": {"correct": True}}}
+        for label, applies, verdict, higher, expected in [
+                ("B", "unknown", "unknown", None, "unknown"),
+                ("B", "no", "unknown", None, "support"),
+                ("B", "yes", "conflict", None, "conflict"),
+                ("A", "unknown", "unknown", None, "support"),
+                ("A", "unknown", "unknown", "R2", "support"),
+                ("B", "unknown", "unknown", "R1", "support"),
+                ("B", "unknown", "unknown", "R2", "unknown")]:
+            with self.subTest(label=label, applies=applies, higher=higher), tempfile.TemporaryDirectory() as tmp:
+                rules = [{"id": rid, "event": {"submitted": "*"}, "when": when,
+                          "result": {"choose": choice}, "overrides": [other] if higher == rid else []}
+                         for rid, when, choice, other in [("R1", "X holds.", "A", "R2"),
+                                                          ("R2", "Y holds.", label, "R1")]]
+                calls = []
+
+                def judge(payload, metadata):
+                    rid = metadata["rule_id"]
+                    calls.append(rid)
+                    condition, decision = ("yes", "support") if rid == "R1" else (applies, verdict)
+                    return finding(payload, decision, condition)
+
+                report = verify("", {"rules": rules}, [row], lambda _: Model(judge), Path(tmp),
+                                "case", 1, prefilter=True)
+                self.assertEqual(calls, ["R1", "R2"])
+                self.assertEqual(report["rule_counts"]["R1"]["support"], 1)
+                self.assertEqual(report["rule_counts"]["R2"][verdict], 1)
+                self.assertEqual(report["records"][0]["verdict"], expected)
+                self.assertEqual(report["counts"][expected], 1)
 
     def test_public_semantic_buckets_through_fresh_l1_and_direct_replay(self):
         source = list(extract_steps("multi_select", "OL01", "H1", {

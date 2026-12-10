@@ -1,11 +1,14 @@
 """Propose, directly verify and refine SkillState policies on public histories."""
 import hashlib
 import json
+from functools import partial
 
 from ..python_replay.bucket_skills import dump
 from ..python_replay import l2_refinement as baseline
 from ..python_replay.task_effects import DELTA_INSTRUCTION, PUBLIC_SCHEMAS, SEMANTIC_SCHEMA, SEMANTIC_SCHEMAS
-from .replay import FILTERED_JUDGE, FILTERED_PROTOCOL, JUDGE, summarize, verify
+from . import action_rules, group_refinement as grouped
+from .event_family import rule_action
+from .replay import FILTERED_JUDGE, JUDGE, summarize, verify
 
 
 PROTOCOL = "direct_llm_rule_record_v1"
@@ -86,10 +89,26 @@ def refine(inputs, instance, rows, data, folder, factory, workers, max_reflectio
 
 def refine_group(inputs, instance, cards, evidence, records, bucket_schema, folder, factory, workers,
                  max_reflections, *, family=None):
-    schema = (baseline.scoped_policy_schema(cards) if family is None else
-              baseline.scoped_policy_schema(cards, scope_keys=("tool", "name", "action", "op")))
-    validate = lambda value: baseline.validate_policy(baseline.scope_candidate_priorities(value), cards)
-    proposal, reflection = baseline.PROPOSE, REFLECT
+    if family is None:
+        schema = baseline.scoped_policy_schema(cards)
+        validate = lambda value: baseline.validate_policy(baseline.scope_candidate_priorities(value), cards)
+        proposal, reflection = baseline.PROPOSE, REFLECT
+        protocol, judge = PROTOCOL, JUDGE
+    else:
+        event = rule_action(records[0])
+        if any(baseline.encode(rule_action(r)) != baseline.encode(event) for r in records):
+            raise ValueError("Each refinement group must contain exactly one concrete action")
+        schema = action_rules.policy_schema(event, cards)
+        validate = action_rules.validator(schema)
+        evidence = {**evidence, "action": event}
+        proposal = action_rules.PROPOSE + baseline.LEGACY_INVENTORY
+        reflection = action_rules.REFLECT + baseline.LEGACY_INVENTORY
+        if event != records[0]["source"]["event"]:
+            binding = ("\nUse the current work order's ID for work_order_id in every call. "
+                       "Training order IDs identify examples. Describe branch conditions using task facts.")
+            proposal += binding
+            reflection += binding
+        protocol, judge = action_rules.PROTOCOL, FILTERED_JUDGE + "\n" + action_rules.JUDGE
     outcomes = evidence.get("case_outcomes", [])
     if outcomes:
         proposal += "\n" + baseline.outcome_instruction(outcomes)
@@ -108,19 +127,9 @@ def refine_group(inputs, instance, cards, evidence, records, bucket_schema, fold
     if not 0 <= max_reflections <= 3:
         raise ValueError("At most three reflection rounds are supported")
     folder.mkdir(parents=True, exist_ok=True)
-    protocol, judge = (FILTERED_PROTOCOL, FILTERED_JUDGE) if family is not None else (PROTOCOL, JUDGE)
     signature = hashlib.sha256(json.dumps([protocol, judge, REFLECT, bucket_schema, cards, evidence, records, inputs.pyramid_context, max_reflections],
                                         sort_keys=True).encode()).hexdigest()
     if family is not None:
-        from . import group_refinement as grouped
-        proposal += "\n" + grouped.SCOPE
-        reflection = reflection.replace(" and the original public evidence", " and the action-local evidence") + "\n" + grouped.SCOPE
-        reflection = reflection.replace("independent LLM verdicts", "per-pair verdicts (explicit action mismatches are prefiltered as unknown)")
-        reflection += ("\nRecord counts use effective policy verdicts after transitive overrides. "
-                       "Rule counts include shadowed rules for diagnosis. An overridden_by entry "
-                       "identifies an applicable higher-priority rule. A shadowed counterexample "
-                       "alone does not contradict the effective prediction.")
-        validate = grouped.candidate_validator(family, cards, schema)
         signature = grouped.signature(signature, family, proposal, reflection, schema, factory, folder)
     manifest = folder / "refinement.json"
     if manifest.exists() and json.loads(manifest.read_bytes())["input_sha256"] != signature:
@@ -134,12 +143,14 @@ def refine_group(inputs, instance, cards, evidence, records, bucket_schema, fold
     regression_check = support_regressions if family is None else grouped.pair_regressions
     candidates = []
     stopped = {}
+    request_pool = getattr(factory, 'request_pool', None)
     for round_id in range(max_reflections + 1):
         current = folder / f"round-{round_id}"
         try:
-            policy = baseline.request(factory, current / "candidate", prompt, schema, validate,
-                             {"endpoint": "extraction", "phase": "propose" if round_id == 0 else "reflection",
-                              "instance": instance, "round": round_id}, candidate_cards=cards)
+            propose = partial(baseline.request, factory, current / "candidate", prompt, schema, validate,
+                              {"endpoint": "extraction", "phase": "propose" if round_id == 0 else "reflection",
+                               "instance": instance, "round": round_id}, candidate_cards=cards)
+            policy = propose() if request_pool is None else request_pool.submit(propose).result()
         except baseline.InvalidCandidate as exc:
             if not candidates:
                 raise
@@ -148,7 +159,7 @@ def refine_group(inputs, instance, cards, evidence, records, bucket_schema, fold
             break
         dump(current / "candidate.json", policy)
         report = verify(inputs.pyramid_context, policy, records, factory, current / "replay", instance, workers,
-                        prefilter=family is not None)
+                        branched=family is not None)
         dump(current / "verification.json", report)
         summary = baseline.verification_by_event(report)
         checked_policy = baseline.verified_policy(policy, summary) if family is None else policy
@@ -181,13 +192,18 @@ def refine_group(inputs, instance, cards, evidence, records, bucket_schema, fold
     if family is not None or "restored_events" in best:
         dump(folder / "selected-verification.json", best["report"])
         dump(folder / "selected-policy.json", best["policy"])
+    published = best["policy"]
+    if family is not None:
+        published, withheld = action_rules.operational_policy(best, candidates)
+        dump(folder / "operational-policy.json", published)
+        dump(folder / "withheld-branches.json", withheld)
     dump(folder / "selection.json", {**stopped, "selected_round": best["round"], "records": len(records),
          "restored_events": best.get("restored_events", []), "restored_from_round": best.get("restored_from_round"),
          "remaining_regressions": best["regressions"],
          "candidates": [{k: v for k, v in c.items() if k not in {"policy", "report", "regressions"}} for c in options]})
     target = folder / "SKILL.md"
     temporary = target.with_suffix(".tmp")
-    heading = "" if family is None else f"# Event family `{family}`\n\n"
-    temporary.write_text(heading + baseline.render(best["policy"]), encoding="utf-8")
+    text = baseline.render(published) if family is None else action_rules.render(published)
+    temporary.write_text(text, encoding="utf-8")
     temporary.replace(target)
-    return best
+    return {**best, "operational_policy": published} if family is not None else best
