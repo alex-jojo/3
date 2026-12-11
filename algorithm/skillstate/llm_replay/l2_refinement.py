@@ -6,7 +6,7 @@ from functools import partial
 from ..python_replay.bucket_skills import dump
 from ..python_replay import l2_refinement as baseline
 from ..python_replay.task_effects import DELTA_INSTRUCTION, PUBLIC_SCHEMAS, SEMANTIC_SCHEMA, SEMANTIC_SCHEMAS
-from . import action_rules, group_refinement as grouped
+from . import action_rules, dependency_conditions, group_refinement as grouped
 from .event_family import rule_action
 from .replay import FILTERED_JUDGE, JUDGE, summarize, verify
 
@@ -99,18 +99,18 @@ def refine_group(inputs, instance, cards, evidence, records, bucket_schema, fold
         if any(baseline.encode(rule_action(r)) != baseline.encode(event) for r in records):
             raise ValueError("Each refinement group must contain exactly one concrete action")
         schema = action_rules.policy_schema(event, cards)
-        validate = action_rules.validator(schema)
         evidence = {**evidence, "action": event}
         proposal = action_rules.PROPOSE + baseline.LEGACY_INVENTORY
         reflection = action_rules.REFLECT + baseline.LEGACY_INVENTORY
-        if event != records[0]["source"]["event"]:
-            if records[0]["source"].get("family") == "dependency":
-                binding = ("\nUse the current work order's ID for work_order_id in every call. "
-                           "Training order IDs identify examples. Describe branch conditions using task facts.")
-            else:
-                binding = "\n" + action_rules.OL_BINDING
-            proposal += binding
-            reflection += binding
+        check_condition = None
+        if records[0]["source"].get("family") == "dependency":
+            check_condition = dependency_conditions.condition_check(records, evidence)
+            proposal += dependency_conditions.INSTRUCTION
+            reflection += dependency_conditions.INSTRUCTION
+        elif event != records[0]["source"]["event"]:
+            proposal += "\n" + action_rules.OL_BINDING
+            reflection += "\n" + action_rules.OL_BINDING
+        validate = action_rules.validator(schema, check_condition=check_condition)
         if any('evidence_scope' in card for card in cards):
             scope = ("\nFor a card with evidence_scope, its text summarizes source_card_count records. "
                      "Only group_record_ids are replayed for this action. Use those records for group-level claims.")

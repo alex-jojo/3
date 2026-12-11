@@ -44,7 +44,7 @@ def policy_schema(event, cards):
                           'unresolved': {'type': 'array', 'items': text}})
 
 
-def validator(schema):
+def validator(schema, *, check_condition=None):
     check = Draft7Validator(schema)
 
     def validate(policy):
@@ -56,6 +56,8 @@ def validator(schema):
             condition = b['when'].strip()
             if not condition or not b['effect'].strip() or condition in conditions:
                 raise ValueError('Each branch needs a distinct nonempty condition and a testable effect')
+            if check_condition:
+                check_condition(condition)
             conditions.add(condition)
         return policy
 

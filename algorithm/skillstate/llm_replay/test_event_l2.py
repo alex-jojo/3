@@ -14,6 +14,7 @@ from ..python_replay.public_steps import extract_steps
 from .event_family import Group, canonical, event_family, group_evidence, partition, partition_actions
 from . import group_refinement as grouped
 from . import action_rules
+from . import dependency_conditions
 from .group_refinement import pair_regressions
 from .l2_refinement import refine_group
 from .prepare_event_suite import training_plan
@@ -314,6 +315,55 @@ class FamilyTests(unittest.TestCase):
                                   lambda _: Model(reply), 1, 0, family=shared.key)
             self.assertEqual(result['policy']['rules'][0]['event'], event)
             self.assertCountEqual(judged, ['first', 'second'])
+
+    def test_dependency_conditions_check_identity_only_in_when(self):
+        row = {'record_id': 'R03/step/1', 'bucket_id': 'FP01-022', 'source': {'case': 'R03'},
+               'condition': {'opening': {'initial': {'work_order_id': 'order-alpine',
+                                                     'component_id': 'R03', 'prerequisites': ['R03']}}}}
+        evidence = {'openings': {'O1': {}}, 'pre_action_states': {'S1': {}},
+                    'case_outcomes': [{'case': 'case-larch'}]}
+        check = dependency_conditions.condition_check([row], evidence)
+        for when in ["work_order_id in ['order-alpine']", "the order is order-alpine",
+                     "case == 'unseen'", "source.case ends with '3'", "state is S1 or O1",
+                     "case-larch applies", "branch for R03/step/1", "FP01-022 applies",
+                     "required_output == 'R03'", "work_order_id.endswith('03')", "work order ends in 03",
+                     "arguments.work_order_id == opening.initial.work_order_id and case_id == 'R03'"]:
+            with self.subTest(when=when), self.assertRaisesRegex(ValueError, 'example identifier'):
+                check(when)
+        for when in ["required_output == 'floor_slabs' and 'west_metric' in available_outputs",
+                     "opening.initial.component_id == 'R03' and 'R03' in prerequisites",
+                     "arguments.work_order_id != opening.initial.work_order_id"]:
+            check(when)
+
+    def test_dependency_retries_id_conditions_on_proposal_and_reflection_with_unbound_action(self):
+        event = {'name': 'extract_wall_axes'}
+        steps = list(extract_steps('dependency', 'FP01', 'R03', {
+            'initial': {'work_order_id': 'floor-plan-FP01-training-R03', 'required_output': 'wall_axes'},
+            'step/1': {'action': event, 'observation': {'observation': {'available_outputs': ['wall_axes']}}}}))
+        data = make_buckets(steps)
+        cards, _, records = baseline.prepare(
+            [dict(bucket=b, skill='Produces wall axes.') for b in build_tasks(data, 'FP01')], data, 'FP01')
+        group, = partition_actions(cards, records)
+        attempts = Counter()
+        good = "required_output == 'wall_axes'"
+
+        def reply(payload, meta):
+            phase = meta['phase']
+            if phase == 'verification':
+                self.assertEqual(payload['rule']['branches'][0]['when'], good)
+                return {**finding(payload, 'unknown', 'no'), 'branch': None}
+            attempts[phase] += 1
+            invalid = "work_order_id == 'floor-plan-FP01-training-R03'" if phase == 'propose' else "case == 'R03'"
+            when = invalid if attempts[phase] == 1 else good
+            return {'rules': [action_rule(payload, when)], 'unresolved': []}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            refine_group(SimpleNamespace(pyramid_context='Public floor-plan task.'), 'FP01',
+                         cards, group_evidence(group), records, data['schema'], folder,
+                         lambda _: Model(reply), 1, 1, family=group.key)
+            self.assertEqual(attempts, {'propose': 2, 'reflection': 2})
+            self.assertEqual(read(folder / 'operational-policy.json')['rules'][0]['branches'][0]['when'], good)
 
     def test_ol_field_binding_preserves_raw_replay_and_literal_errors(self):
         steps = []
