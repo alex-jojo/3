@@ -16,6 +16,29 @@ supporting training buckets for each branch. Leave uncovered states in unresolve
 For a label submission, describe when that label would be accepted or rejected.
 A rejected submission only excludes that label for that input."""
 
+SELECTION_PROPOSAL = """Decide whether this option belongs in the completed order. It may be
+always required, never required, or conditional on at most two of the five order attributes.
+Use the simplest policy consistent with the training evidence. A constant policy has
+condition "always". For a conditional policy, give mutually exclusive include and skip
+conditions. Merge cases with the same decision.
+
+Return one rule for the supplied action. In each branch, put the selection condition in
+when and start effect with "Include" or "Skip", followed by the option and the observed
+effect of executing the action. Cite the supporting buckets. Record undecidable cases in
+unresolved. Check the rule against successful final sets, including absent options, and
+against informative first-use rewards. An untried action in a failed case has no label."""
+
+SELECTION_PROPOSALS = {
+    ('GB', 'pack'): SELECTION_PROPOSAL + """
+A valid first pack earns 1 for a required item and 0 for an unneeded item. Extra copies
+and rejected calls also earn 0. Check the box before using a reward as evidence.""",
+    ('OL', 'write_section'): SELECTION_PROPOSAL + """
+Every section has reference values. A valid first write with all fields copied correctly
+earns 1 for a required section and 0 for an unneeded section. Check field values, prior
+copies and rejection before interpreting a zero. Decide section membership separately
+from whether the supplied arguments would earn credit.""",
+}
+
 REFLECT = """Revise the branches of the single action rule using the supplied training
 triples and replay findings. Compare the selected branch's prediction to the observed
 effect. For an uncovered state, add a branch only when supported. Keep supported cases,
