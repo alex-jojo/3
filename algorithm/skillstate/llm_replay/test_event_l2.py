@@ -235,7 +235,17 @@ class FamilyTests(unittest.TestCase):
                                           for r in payload['case_outcomes']], [('A', True), ('B', False)])
                         return {'rules': [action_rule(payload)], 'unresolved': []}
 
-                    run_instance(inputs, instance, args, lambda _: Model(reply))
+                    with patch.object(baseline, 'request', wraps=baseline.request) as requests:
+                        run_instance(inputs, instance, args, lambda _: Model(reply))
+                    prompts = {call.args[5]['phase']: call.args[2][-1]['content']
+                               for call in requests.call_args_list}
+                    if instance in ('GB01', 'OL01'):
+                        self.assertTrue(prompts['propose'].startswith('Decide whether this option belongs'))
+                        evidence = 'valid first pack' if instance == 'GB01' else 'valid first write'
+                        self.assertIn(evidence, prompts['propose'])
+                    else:
+                        self.assertTrue(prompts['propose'].startswith(action_rules.PROPOSE))
+                    self.assertTrue(prompts['reflection'].startswith(action_rules.REFLECT))
                     manifest = read(args.output / 'L2' / 'multi_select' / instance / 'manifest.json')
                     group, = manifest['groups']
                     self.assertEqual((group['event_family'], group['record_ids']),

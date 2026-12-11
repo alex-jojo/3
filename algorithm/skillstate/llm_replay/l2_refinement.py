@@ -101,13 +101,17 @@ def refine_group(inputs, instance, cards, evidence, records, bucket_schema, fold
         schema = action_rules.policy_schema(event, cards)
         evidence = {**evidence, "action": event}
         proposal = action_rules.PROPOSE + baseline.LEGACY_INVENTORY
+        source = records[0]["source"]
+        tool = event.get("tool") if isinstance(event, dict) else None
+        if source.get("family", getattr(inputs, "family", None)) == "multi_select" and isinstance(tool, str):
+            proposal = action_rules.SELECTION_PROPOSALS.get((instance[:-2], tool), proposal)
         reflection = action_rules.REFLECT + baseline.LEGACY_INVENTORY
         check_condition = None
-        if records[0]["source"].get("family") == "dependency":
+        if source.get("family") == "dependency":
             check_condition = dependency_conditions.condition_check(records, evidence)
             proposal += dependency_conditions.INSTRUCTION
             reflection += dependency_conditions.INSTRUCTION
-        elif event != records[0]["source"]["event"]:
+        elif event != source["event"]:
             proposal += "\n" + action_rules.OL_BINDING
             reflection += "\n" + action_rules.OL_BINDING
         validate = action_rules.validator(schema, check_condition=check_condition)
